@@ -1,0 +1,37 @@
+## .NET Core
+[Bb]in/
+[Oo]bj/
+[Ll]og/
+[Ll]ogs/
+
+## Visual Studio
+.vs/
+*.user
+*.userosscache
+*.suo
+*.ide/
+*.rsuser
+
+## Visual Studio Code
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+## User-specific / runtime files
+appsettings.Development.json
+pdfsolver.db*
+UploadedPdfs/*
+!UploadedPdfs/.gitkeep
+ExtractedImages/
+TestResults/
+*.log
+*.tmp
+*.csv
+*.txt
+*.pdf
+
+## OS generated
+.DS_Store
+Thumbs.db

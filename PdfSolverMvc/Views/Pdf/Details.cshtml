@@ -1,0 +1,403 @@
+@using System.IO
+@using System.Text.RegularExpressions
+@using PdfSolverMvc.Services
+@model PdfDetailsViewModel
+@{
+    ViewData["Title"] = $"3. PDF Content - {Model.Document.OriginalFileName}";
+    var totalImages = Model.Pages.Sum(p => p.Images?.Count ?? 0);
+    var activeModel = !string.IsNullOrWhiteSpace(Model.Document.ActiveGeminiModel) ? Model.Document.ActiveGeminiModel : Model.ActiveGeminiModel;
+
+    // Helper functions for crossed-out/strikethrough detection in cell text (supports inline ~~word~~)
+    bool HasStrikethrough(string? text) => !string.IsNullOrEmpty(text) && text.Contains("~~");
+    bool IsEntirelyStruck(string? text) => !string.IsNullOrEmpty(text) && text.Trim().StartsWith("~~") && text.Trim().EndsWith("~~") && text.Trim().Length > 4;
+
+    Microsoft.AspNetCore.Html.IHtmlContent RenderMarkup(string? text)
+    {
+        if (string.IsNullOrEmpty(text)) return Microsoft.AspNetCore.Html.HtmlString.Empty;
+        if (!text.Contains("~~")) return new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(text));
+
+        // Replace ~~word~~ with <del class="struck-span">word</del>
+        var pattern = @"~~(.*?)~~";
+        var replaced = Regex.Replace(text, pattern, m =>
+        {
+            var inner = System.Net.WebUtility.HtmlEncode(m.Groups[1].Value);
+            return $"<del class=\"struck-span text-danger fw-semibold\">{inner}</del>";
+        });
+
+        return new Microsoft.AspNetCore.Html.HtmlString(replaced);
+    }
+
+    // Count crossed-out rows across all pages
+    int totalCrossedOutRows = Model.Pages.Sum(p => p.TableRows.Count(r => r.Any(c => HasStrikethrough(c))));
+}
+
+<style>
+    /* In-place cross-out highlight styling */
+    .table td.struck-cell, .excel-table td.struck-cell {
+        background-color: #fee2e2 !important;
+        box-shadow: inset 0 0 0 9999px #fee2e2 !important;
+        color: #dc2626 !important;
+        font-weight: 500;
+    }
+    del.struck-span {
+        text-decoration: line-through !important;
+        background-color: #fee2e2;
+        padding: 1px 4px;
+        border-radius: 3px;
+    }
+    .excel-table td, .excel-table th {
+        border: 1px solid #dee2e6;
+        padding: 4px 8px;
+        font-size: 0.78rem;
+    }
+    .excel-header-col {
+        background: #f1f5f9;
+        color: #0a192f;
+        font-weight: 700;
+        text-align: center;
+        border: 1px solid #dee2e6;
+    }
+    .excel-row-num {
+        background: #f8fafc;
+        color: #64748b;
+        font-weight: 600;
+        text-align: center;
+        width: 45px;
+        border: 1px solid #dee2e6;
+        user-select: none;
+    }
+    .excel-header-cell {
+        background-color: #e2e8f0 !important;
+        color: #0a192f !important;
+        font-weight: 700 !important;
+    }
+</style>
+
+<div class="card p-3 mb-4">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3">
+        <div>
+            <nav aria-label="breadcrumb">
+                <ol class="breadcrumb mb-1 small">
+                    <li class="breadcrumb-item"><a asp-action="Index" class="text-decoration-none">List Information</a></li>
+                    <li class="breadcrumb-item active">@Model.Document.OriginalFileName</li>
+                </ol>
+            </nav>
+            <h2 class="h4 fw-bold mb-0 d-flex align-items-center gap-2">
+                <i class="bi bi-file-earmark-pdf-fill text-danger"></i>
+                <span>@Model.Document.OriginalFileName</span>
+                <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25 fs-6 fw-semibold">
+                    @Model.Document.ExtractionMethod
+                </span>
+                <span class="badge bg-info bg-opacity-10 text-primary border border-info border-opacity-25 fs-6 fw-semibold">
+                    <i class="bi bi-robot me-1"></i>Gemini: <strong>@activeModel</strong>
+                </span>
+            </h2>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+            <a asp-action="ExportExcel" asp-route-id="@Model.Document.Id" id="exportExcelBtn" class="btn btn-success fw-semibold">
+                <i class="bi bi-file-earmark-excel me-1"></i>Export Excel
+            </a>
+            <a asp-action="ExportCsv" asp-route-id="@Model.Document.Id" id="exportCsvBtn" class="btn btn-outline-success fw-semibold">
+                <i class="bi bi-file-earmark-spreadsheet me-1"></i>Export CSV
+            </a>
+            <a asp-action="ExportText" asp-route-id="@Model.Document.Id" class="btn btn-outline-success">
+                <i class="bi bi-file-earmark-text me-1"></i>Aligned Text
+            </a>
+            <a asp-action="ViewFile" asp-route-id="@Model.Document.Id" asp-route-download="true" class="btn btn-outline-secondary">
+                <i class="bi bi-download me-1"></i>PDF
+            </a>
+            <a asp-action="Upload" class="btn btn-primary fw-semibold">
+                <i class="bi bi-cloud-arrow-up me-1"></i>Upload Another
+            </a>
+        </div>
+    </div>
+</div>
+
+<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
+    <ul class="nav nav-pills lt-tabs gap-2" id="contentTabs" role="tablist">
+        <li class="nav-item" role="presentation">
+            <button class="nav-link active" id="grid-tab" data-bs-toggle="tab" data-bs-target="#grid-pane" type="button">
+                <i class="bi bi-table me-1"></i>Structured Grid (@Model.Pages.Count Pages)
+            </button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="excel-tab" data-bs-toggle="tab" data-bs-target="#excel-pane" type="button">
+                <i class="bi bi-file-earmark-excel-fill text-success me-1"></i>Excel Preview
+            </button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="images-tab" data-bs-toggle="tab" data-bs-target="#images-pane" type="button">
+                <i class="bi bi-images me-1"></i>Extracted Images (@totalImages)
+            </button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="raw-tab" data-bs-toggle="tab" data-bs-target="#raw-pane" type="button">
+                <i class="bi bi-code-square me-1"></i>Extracted Text
+            </button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="pdf-tab" data-bs-toggle="tab" data-bs-target="#pdf-pane" type="button">
+                <i class="bi bi-file-pdf me-1"></i>Original PDF Viewer
+            </button>
+        </li>
+    </ul>
+
+    @if (totalCrossedOutRows > 0)
+    {
+        <div class="d-flex align-items-center gap-2">
+            <span class="badge border" style="background-color: #fee2e2; color: #dc2626; border-color: #fca5a5 !important; text-decoration: line-through; font-weight: 600; font-size: 0.8rem;">
+                Crossed-Out (@totalCrossedOutRows rows)
+            </span>
+            <div class="btn-group btn-group-sm" role="group" id="gridFilterGroup">
+                <button type="button" class="btn btn-outline-primary active" data-filter="all">All Rows</button>
+                <button type="button" class="btn btn-outline-primary" data-filter="active">Active Only</button>
+                <button type="button" class="btn btn-outline-primary" data-filter="struck">Crossed-Out Only</button>
+            </div>
+        </div>
+    }
+</div>
+
+<div class="tab-content">
+    <!-- Structured Grid Tab -->
+    <div class="tab-pane fade show active" id="grid-pane">
+        @if (!Model.Pages.Any())
+        {
+            <div class="card p-4 text-muted">No structured rows were extracted.</div>
+        }
+        else
+        {
+            foreach (var p in Model.Pages)
+            {
+                <div class="card mb-4 overflow-hidden">
+                    <div class="card-header bg-white py-2 px-3 d-flex flex-wrap justify-content-between align-items-center gap-2 border-bottom">
+                        <span class="fw-bold text-dark">Page @p.PageNumber &mdash; Column-Aligned Grid</span>
+                        <span class="small text-muted d-flex flex-wrap align-items-center gap-1">
+                            <span class="badge bg-secondary">@p.ExtractionType</span>
+                            @if (p.OcrConfidence.HasValue)
+                            {
+                                <span class="badge bg-info text-dark">Confidence: @($"{p.OcrConfidence.Value:P0}")</span>
+                            }
+                            @if (!string.IsNullOrWhiteSpace(p.SelectedPsm))
+                            {
+                                <span class="badge bg-light text-dark border">PSM: @p.SelectedPsm</span>
+                            }
+                            @if (p.RotationDegrees.HasValue && Math.Abs(p.RotationDegrees.Value) >= 0.5)
+                            {
+                                <span class="badge bg-light text-dark border">Rotated: @($"{p.RotationDegrees.Value:0.#}°")</span>
+                            }
+                            <span class="badge bg-light text-dark border"><i class="bi bi-images me-1"></i>@(p.Images?.Count ?? 0) images</span>
+                            <span class="ms-1">@p.TableRows.Count rows &middot; @p.WordCount words</span>
+                            <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">Accurate</span>
+                        </span>
+                    </div>
+                    @if (!string.IsNullOrWhiteSpace(p.ExtractionNotes))
+                    {
+                        <div class="px-3 py-1 bg-warning bg-opacity-10 border-bottom small text-muted">
+                            <i class="bi bi-info-circle me-1"></i>@p.ExtractionNotes
+                        </div>
+                    }
+                    <div class="table-responsive" style="max-height: 70vh;">
+                        <table class="table table-sm table-striped table-bordered table-hover mb-0 small grid-table" style="font-size: 0.78rem; white-space: nowrap;">
+                            <tbody>
+                                @for (int rIdx = 0; rIdx < p.TableRows.Count; rIdx++)
+                                {
+                                    var row = p.TableRows[rIdx];
+                                    bool rowHasStruck = row.Any(c => HasStrikethrough(c));
+                                    bool rowAllStruck = row.Count > 0 && row.All(c => IsEntirelyStruck(c));
+
+                                    <tr data-has-struck="@(rowHasStruck ? "true" : "false")" data-all-struck="@(rowAllStruck ? "true" : "false")">
+                                        @for (int cIdx = 0; cIdx < row.Count; cIdx++)
+                                        {
+                                            var rawCell = row[cIdx];
+                                            bool isCellStruck = IsEntirelyStruck(rawCell);
+                                            <td class="@(isCellStruck ? "struck-cell" : "")">@RenderMarkup(rawCell)</td>
+                                        }
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    @if (!string.IsNullOrWhiteSpace(p.RawOcrText))
+                    {
+                        <details class="border-top bg-light px-3 py-2 small">
+                            <summary class="fw-semibold text-muted" style="cursor: pointer;">Raw OCR / Reading-Order Text</summary>
+                            <pre class="mt-2 mb-0" style="white-space: pre-wrap; font-size: 0.8rem;">@p.RawOcrText</pre>
+                        </details>
+                    }
+                </div>
+            }
+        }
+    </div>
+
+    <!-- Excel Preview Tab -->
+    <div class="tab-pane fade" id="excel-pane">
+        <div class="card mb-3 p-3 bg-light d-flex flex-row justify-content-between align-items-center">
+            <div class="d-flex align-items-center gap-2">
+                <i class="bi bi-file-earmark-excel-fill text-success fs-3"></i>
+                <div>
+                    <h5 class="mb-0 fw-bold">@($"{System.IO.Path.GetFileNameWithoutExtension(Model.Document.OriginalFileName)}_extracted.xlsx")</h5>
+                    <span class="small text-muted">Preview sheets with column letters (A, B, C...) and row indices. Download matches this exact layout.</span>
+                </div>
+                <span class="badge bg-secondary ms-2">@Model.Pages.Count Sheets</span>
+            </div>
+            <a asp-action="ExportExcel" asp-route-id="@Model.Document.Id" class="btn btn-success fw-semibold preview-download-excel">
+                <i class="bi bi-download me-1"></i>Download .xlsx
+            </a>
+        </div>
+
+        @if (!Model.Pages.Any())
+        {
+            <div class="card p-4 text-muted">No workbook pages available.</div>
+        }
+        else
+        {
+            <ul class="nav nav-tabs mb-3" id="excelSheetsNav" role="tablist">
+                @for (int pIdx = 0; pIdx < Model.Pages.Count; pIdx++)
+                {
+                    var pageNum = Model.Pages[pIdx].PageNumber;
+                    <li class="nav-item" role="presentation">
+                        <button class="nav-link @(pIdx == 0 ? "active" : "")" id="sheet-tab-@pageNum" data-bs-toggle="tab" data-bs-target="#sheet-pane-@pageNum" type="button">
+                            <i class="bi bi-file-spreadsheet me-1"></i>Page @pageNum
+                        </button>
+                    </li>
+                }
+            </ul>
+
+            <div class="tab-content" id="excelSheetsContent">
+                @for (int pIdx = 0; pIdx < Model.Pages.Count; pIdx++)
+                {
+                    var pageItem = Model.Pages[pIdx];
+                    int maxCols = pageItem.TableRows.Count > 0 ? pageItem.TableRows.Max(r => r.Count) : 0;
+
+                    <div class="tab-pane fade @(pIdx == 0 ? "show active" : "")" id="sheet-pane-@(pageItem.PageNumber)">
+                        <div class="table-responsive bg-white border rounded" style="max-height: 65vh;">
+                            <table class="excel-table table table-sm mb-0">
+                                <thead>
+                                    <tr>
+                                        <th class="excel-row-num">#</th>
+                                        @for (int c = 0; c < maxCols; c++)
+                                        {
+                                            <th class="excel-header-col">@ExcelExportService.ColumnNumberToLetter(c + 1)</th>
+                                        }
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    @for (int rIdx = 0; rIdx < pageItem.TableRows.Count; rIdx++)
+                                    {
+                                        var row = pageItem.TableRows[rIdx];
+                                        bool isHeader = (rIdx == 0);
+                                        <tr>
+                                            <td class="excel-row-num">@(rIdx + 1)</td>
+                                            @for (int cIdx = 0; cIdx < maxCols; cIdx++)
+                                            {
+                                                var rawVal = cIdx < row.Count ? row[cIdx] : string.Empty;
+                                                bool isStruck = IsEntirelyStruck(rawVal);
+                                                <td class="@(isStruck ? "struck-cell" : (isHeader ? "excel-header-cell" : ""))">@RenderMarkup(rawVal)</td>
+                                            }
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </div>
+
+    <!-- Images Tab -->
+    <div class="tab-pane fade" id="images-pane">
+        @if (totalImages == 0)
+        {
+            <div class="card p-4 text-muted">
+                No separate embedded raster images were detected in this PDF. Vector-drawn schematics remain part of the page graphics and can be viewed in the <strong>Original PDF Viewer</strong> tab.
+            </div>
+        }
+        else
+        {
+            <div class="row g-3">
+                @foreach (var p in Model.Pages)
+                {
+                    if (p.Images == null) continue;
+                    foreach (var img in p.Images)
+                    {
+                        <div class="col-md-6 col-lg-4">
+                            <div class="card h-100 overflow-hidden">
+                                <div class="card-header bg-white d-flex justify-content-between align-items-center small">
+                                    <span class="fw-bold">@img.ImageId <span class="text-muted fw-normal">(Page @img.PageNumber)</span></span>
+                                    <span class="badge bg-light text-dark border">@img.WidthPx &times; @img.HeightPx px</span>
+                                </div>
+                                <div class="card-body d-flex flex-column justify-content-between text-center">
+                                    <div class="p-3 border rounded bg-light mb-3 d-flex align-items-center justify-content-center" style="min-height: 170px;">
+                                        <img src="@Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName })"
+                                             alt="@img.ImageId"
+                                             class="img-fluid"
+                                             style="max-height: 220px; object-fit: contain;" />
+                                    </div>
+                                    <div class="text-start small">
+                                        @if (!string.IsNullOrWhiteSpace(img.NearbyCaption))
+                                        {
+                                            <div class="mb-1"><strong>Caption:</strong> @img.NearbyCaption</div>
+                                        }
+                                        <div class="text-muted mb-2">
+                                            <strong>Bounds:</strong> X=@img.BoundsLeft, Y=@img.BoundsBottom, W=@img.BoundsWidth, H=@img.BoundsHeight
+                                        </div>
+                                        <a asp-action="ViewImage"
+                                           asp-route-id="@Model.Document.Id"
+                                           asp-route-fileName="@img.RelativeFileName"
+                                           asp-route-download="true"
+                                           class="btn btn-sm btn-outline-primary w-100 fw-semibold">
+                                            <i class="bi bi-download me-1"></i>Download Image (PNG)
+                                        </a>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                }
+            </div>
+        }
+    </div>
+
+    <!-- Extracted Text Tab -->
+    <div class="tab-pane fade" id="raw-pane">
+        <div class="card p-4 bg-dark text-light border-0">
+            <pre class="mb-0 text-light" style="white-space: pre-wrap; font-size: 0.84rem;">@Model.Document.RawExtractedText</pre>
+        </div>
+    </div>
+
+    <!-- Original PDF Viewer Tab -->
+    <div class="tab-pane fade" id="pdf-pane">
+        <div class="card overflow-hidden" style="height: 78vh;">
+            <iframe src="@Url.Action("ViewFile", "Pdf", new { id = Model.Document.Id })"
+                    width="100%" height="100%" style="border: none;"></iframe>
+        </div>
+    </div>
+</div>
+
+@section Scripts {
+    <script>
+        // Toggle Filter Logic (All / Active Only / Crossed-Out Only)
+        document.querySelectorAll('#gridFilterGroup button').forEach(btn => {
+            btn.addEventListener('click', function () {
+                document.querySelectorAll('#gridFilterGroup button').forEach(b => b.classList.remove('active'));
+                this.classList.add('active');
+
+                const mode = this.getAttribute('data-filter');
+                const rows = document.querySelectorAll('.grid-table tbody tr');
+                rows.forEach(r => {
+                    const hasStruck = r.getAttribute('data-has-struck') === 'true';
+                    const allStruck = r.getAttribute('data-all-struck') === 'true';
+
+                    if (mode === 'all') {
+                        r.style.display = '';
+                    } else if (mode === 'active') {
+                        r.style.display = allStruck ? 'none' : '';
+                    } else if (mode === 'struck') {
+                        r.style.display = hasStruck ? '' : 'none';
+                    }
+                });
+            });
+        });
+    </script>
+}

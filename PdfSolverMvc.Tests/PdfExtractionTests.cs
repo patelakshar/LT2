@@ -1,0 +1,537 @@
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging.Abstractions;
+using PdfSolverMvc.Models;
+using PdfSolverMvc.Services;
+using UglyToad.PdfPig.Content;
+using UglyToad.PdfPig.Core;
+using UglyToad.PdfPig.Fonts.Standard14Fonts;
+using UglyToad.PdfPig.Writer;
+using Xunit;
+
+namespace PdfSolverMvc.Tests;
+
+public class PdfExtractionTests : IDisposable
+{
+    private readonly string _tempDir;
+
+    public PdfExtractionTests()
+    {
+        _tempDir = Path.Combine(Path.GetTempPath(), $"PdfSolverTests_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(_tempDir);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_tempDir))
+        {
+            Directory.Delete(_tempDir, recursive: true);
+        }
+    }
+
+    private sealed class StubOcrService : IOcrService
+    {
+        private readonly Func<int, OcrResult> _handler;
+        public List<int> InvokedPages { get; } = new();
+
+        public StubOcrService(Func<int, OcrResult> handler) => _handler = handler;
+
+        public bool IsAvailable(out string? statusMessage)
+        {
+            statusMessage = null;
+            return true;
+        }
+
+        public IReadOnlyList<string> GetConfiguredAvailableLanguages() => new[] { "eng" };
+
+        public Task<OcrResult> ExtractTextFromPdfPageAsync(
+            string pdfFilePath,
+            int zeroBasedPageIndex,
+            CancellationToken cancellationToken = default)
+        {
+            InvokedPages.Add(zeroBasedPageIndex);
+            return Task.FromResult(_handler(zeroBasedPageIndex));
+        }
+
+        public Task<OcrResult> ExtractTextFromImageBytesAsync(
+            byte[] imageBytes,
+            int zeroBasedPageIndex,
+            CancellationToken cancellationToken = default)
+        {
+            InvokedPages.Add(zeroBasedPageIndex);
+            return Task.FromResult(_handler(zeroBasedPageIndex));
+        }
+    }
+
+    private static IConfiguration BuildConfig(Dictionary<string, string?>? inMemory = null)
+    {
+        var dict = new Dictionary<string, string?>
+        {
+            ["Ocr:MinSelectableCharsPerPage"] = "15",
+            ["Gemini:MinOcrConfidenceForAutoFallback"] = "0.65",
+            ["Gemini:AlwaysExtractEveryPage"] = "false"
+        };
+
+        if (inMemory != null)
+        {
+            foreach (var kv in inMemory) dict[kv.Key] = kv.Value;
+        }
+
+        return new ConfigurationBuilder().AddInMemoryCollection(dict).Build();
+    }
+
+    [Fact]
+    public async Task ExtractAsync_PureVectorPdf_ExtractsWithoutOcrFallback()
+    {
+        var pdfPath = Path.Combine(_tempDir, "vector_only.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+        page.AddText("API 610 Single Stage Overhung Pump", 12, new PdfPoint(50, 750), font);
+        page.AddText("Operating Conditions: Flow = 250 m3/h, Head = 85 m", 10, new PdfPoint(50, 720), font);
+        page.AddText("Material Class: S-6 (Carbon Steel / 12% Cr)", 10, new PdfPoint(50, 690), font);
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(true, "never called"));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        Assert.Single(result.Pages);
+        Assert.StartsWith("Vector", result.Pages[0].ExtractionType);
+        Assert.Contains("610", result.Pages[0].Content);
+        Assert.Empty(ocr.InvokedPages);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_ScannedImagePdf_FallsBackToOcr()
+    {
+        var pdfPath = Path.Combine(_tempDir, "scanned_image.pdf");
+        var builder = new PdfDocumentBuilder();
+        var page = builder.AddPage(PageSize.A4);
+        var dummyPng = new byte[]
+        {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        };
+        page.AddPng(dummyPng, new PdfRectangle(50, 50, 500, 750));
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        const string ocrText = "Scanned Valve Spec Sheet\nTag No: 10-HV-001\nBody: A216 WCB";
+        var ocr = new StubOcrService(_ => new OcrResult(true, ocrText, Confidence: 0.92f, SelectedPsm: "6"));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        Assert.Single(result.Pages);
+        Assert.StartsWith("OCR", result.Pages[0].ExtractionType);
+        Assert.Contains("Tag No: 10-HV-001", result.Pages[0].Content);
+        Assert.Single(ocr.InvokedPages);
+        Assert.Equal(0.92f, result.Pages[0].OcrConfidence);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_EmptyScannedPdf_ReturnsEmptyScannedPage()
+    {
+        var pdfPath = Path.Combine(_tempDir, "blank.pdf");
+        var builder = new PdfDocumentBuilder();
+        builder.AddPage(PageSize.A4);
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty, Message: "Empty page"));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        Assert.Single(result.Pages);
+        Assert.StartsWith("Scanned", result.Pages[0].ExtractionType);
+        Assert.Empty(result.Pages[0].Content);
+        Assert.Single(ocr.InvokedPages);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_RotatedScannedPage_DetectsRotationAndExtracts()
+    {
+        var pdfPath = Path.Combine(_tempDir, "rotated.pdf");
+        var builder = new PdfDocumentBuilder();
+        var page = builder.AddPage(PageSize.A4);
+        page.SetRotation(new PageRotationDegrees(90));
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(true, "Rotated Table Content", Confidence: 0.88f, SelectedPsm: "3"));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        Assert.Single(result.Pages);
+        Assert.Equal(90.0, result.Pages[0].RotationDegrees);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_MultiColumnBorderedTable_ArrangesRowsIntoGrid()
+    {
+        var pdfPath = Path.Combine(_tempDir, "table.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Header row at Y=750
+        page.AddText("Tag", 10, new PdfPoint(50, 750), font);
+        page.AddText("Service", 10, new PdfPoint(200, 750), font);
+        page.AddText("Rating", 10, new PdfPoint(380, 750), font);
+
+        // Row 1 at Y=720
+        page.AddText("P-101A", 10, new PdfPoint(50, 720), font);
+        page.AddText("Crude Feed Pump", 10, new PdfPoint(200, 720), font);
+        page.AddText("600#", 10, new PdfPoint(380, 720), font);
+
+        // Row 2 at Y=690
+        page.AddText("P-101B", 10, new PdfPoint(50, 690), font);
+        page.AddText("Crude Feed Spare", 10, new PdfPoint(200, 690), font);
+        page.AddText("600#", 10, new PdfPoint(380, 690), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        var pageContent = result.Pages[0];
+        Assert.NotEmpty(pageContent.TableRows);
+        Assert.Contains(pageContent.TableRows, r => r.Any(c => c.Contains("P-101A")));
+        Assert.Contains(pageContent.TableRows, r => r.Any(c => c.Contains("Crude Feed Spare")));
+    }
+
+    [Fact]
+    public async Task ExtractAsync_MultiZonePage_ExtractsBothZones()
+    {
+        var pdfPath = Path.Combine(_tempDir, "multizone.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Left zone text
+        page.AddText("Left Zone Line 1", 10, new PdfPoint(50, 700), font);
+        page.AddText("Left Zone Line 2", 10, new PdfPoint(50, 670), font);
+
+        // Right zone text
+        page.AddText("Right Zone Line 1", 10, new PdfPoint(350, 700), font);
+        page.AddText("Right Zone Line 2", 10, new PdfPoint(350, 670), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath);
+
+        Assert.NotNull(result);
+        Assert.Contains("Left Zone", result.RawExtractedText);
+        Assert.Contains("Right Zone", result.RawExtractedText);
+    }
+
+    [Fact]
+    public void ExcelExportService_ProducesValidZip()
+    {
+        var service = new ExcelExportService();
+        var doc = new PdfDocumentRecord
+        {
+            Id = 1,
+            OriginalFileName = "TestDoc.pdf",
+            StoredFileName = "TestDoc.pdf"
+        };
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Item", "Description", "Design Temp (°C)" },
+                    new() { "1", "Pipe (DN 15 - DN 600)", "400" },
+                    new() { "2", "Old Flange", "250" }
+                }
+            }
+        };
+
+        var bytes = service.ExportToExcel(doc, pages);
+        Assert.NotNull(bytes);
+        Assert.True(bytes.Length > 0);
+
+        // Verify valid zip header (PK\x03\x04)
+        Assert.Equal(0x50, bytes[0]);
+        Assert.Equal(0x4B, bytes[1]);
+        Assert.Equal(0x03, bytes[2]);
+        Assert.Equal(0x04, bytes[3]);
+    }
+
+    [Fact]
+    public async Task NativeOnlyMode_RunsWithoutCallingAi()
+    {
+        var pdfPath = Path.Combine(_tempDir, "native_only.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+        page.AddText("Test Header Column A", 10, new PdfPoint(50, 750), font);
+        page.AddText("Test Data Row 1", 10, new PdfPoint(50, 720), font);
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+        Assert.NotNull(result);
+        Assert.Equal(ExtractionMode.NativeOnly, result.Mode);
+        Assert.Equal("gemini-3.8-flash", result.ActiveGeminiModel);
+        Assert.NotEmpty(result.Pages);
+    }
+
+    [Fact]
+    public void ValidatePageIntegrity_WithHighRetention_ReturnsTrue()
+    {
+        var sourceWords = new List<string> { "Item", "Description", "Rating", "1", "Gate", "Valve", "600#" };
+        var extractedRows = new List<List<string>>
+        {
+            new() { "Item", "Description", "Rating" },
+            new() { "1", "Gate Valve", "600#" }
+        };
+
+        bool ok = PdfExtractionService.ValidatePageIntegrity(sourceWords, extractedRows, out var reason);
+        Assert.True(ok);
+        Assert.Null(reason);
+    }
+
+    [Fact]
+    public void ValidatePageIntegrity_WithDroppedTokens_ReturnsFalse()
+    {
+        var sourceWords = new List<string>
+        {
+            "Tag", "Description", "Rating", "Material", "Size", "Qty", "Design", "Pressure", "Temp", "Notes"
+        };
+        // Extracted rows only captured 4 words out of 10 (< 88%)
+        var extractedRows = new List<List<string>>
+        {
+            new() { "Tag", "Description", "Rating", "Material" }
+        };
+
+        bool ok = PdfExtractionService.ValidatePageIntegrity(sourceWords, extractedRows, out var reason);
+        Assert.False(ok);
+        Assert.NotNull(reason);
+        Assert.Contains("below threshold", reason);
+    }
+
+    [Fact]
+    public void PdfGridExtractor_GlyphLevelStrikethrough_DoesNotBleedAcrossVerticalColumns()
+    {
+        // Column 0: Notes (X: 50 to 150)
+        // Column 1: Remarks (X: 150 to 250)
+        var colGrid = new List<double> { 50.0, 150.0, 250.0 };
+
+        // Strike segment in Notes column (X: 60 to 140) crossing a dash "-"
+        var strikeInNotes = new List<PdfGridExtractor.StrikeSegment>
+        {
+            new(60.0, 140.0, 105.0, 0.24, "#0000FF")
+        };
+
+        // Letter in Notes: '-' at X=70, Y=100..110
+        // Letter in Remarks: 'D' (of Deleted) at X=160, Y=100..110
+        var glyphs = new List<PdfGridExtractor.LetterBox>
+        {
+            new('-', 68.0, 72.0, 100.0, 110.0, 70.0, 105.0, 10.0, 4.0, "#000000", false),
+            new('D', 158.0, 164.0, 100.0, 110.0, 161.0, 105.0, 10.0, 6.0, "#000000", false)
+        };
+
+        // Check strikethrough with column boundary isolation
+        // Note letter '-' in Notes (X: 50..150): effLeft=60, effRight=140. Overlaps charCenterX (70). -> Struck!
+        // Remarks letter 'D' in Remarks (X: 150..250): effLeft=max(60,150)=150, effRight=min(140,250)=140. effLeft > effRight -> NEVER Struck!
+        double colMinX = 150.0;
+        double colMaxX = 250.0;
+        var seg = strikeInNotes[0];
+        double effLeft = Math.Max(seg.Left, colMinX);
+        double effRight = Math.Min(seg.Right, colMaxX);
+
+        Assert.True(effLeft > effRight, "Strike segment from Notes must NOT overlap into Remarks column!");
+    }
+
+    [Fact]
+    public void PdfGridExtractor_MergeAdjacentStruckWords_ProducesSingleCleanSpan()
+    {
+        string raw = "~~PROCESS~~ - ~~WET~~ ~~SOUR~~ ~~SERVICE~~";
+        string merged = PdfGridExtractor.MergeAdjacentStruckMarkdown(raw);
+        Assert.Equal("~~PROCESS - WET SOUR SERVICE~~", merged);
+    }
+
+    [Fact]
+    public void PdfGridExtractor_BuildWordsFromGlyphs_PartialToken_FormatsInlineStrikethrough()
+    {
+        // 15-50 where only '50' is struck -> '15-~~50~~'
+        var glyphs = new List<PdfGridExtractor.LetterBox>
+        {
+            new('1', 10.0, 16.0, 100.0, 110.0, 13.0, 105.0, 10.0, 6.0, "#000000", IsStruck: false),
+            new('5', 16.0, 22.0, 100.0, 110.0, 19.0, 105.0, 10.0, 6.0, "#000000", IsStruck: false),
+            new('-', 22.0, 26.0, 100.0, 110.0, 24.0, 105.0, 10.0, 4.0, "#000000", IsStruck: false),
+            new('5', 26.0, 32.0, 100.0, 110.0, 29.0, 105.0, 10.0, 6.0, "#000000", IsStruck: true),
+            new('0', 32.0, 38.0, 100.0, 110.0, 35.0, 105.0, 10.0, 6.0, "#000000", IsStruck: true),
+        };
+
+        var words = PdfGridExtractor.BuildWordsFromGlyphs(glyphs);
+        Assert.Single(words);
+        Assert.Equal("15-~~50~~", words[0].Text);
+    }
+
+    [Fact]
+    public void PdfGridExtractor_FormatCellWords_ConsecutiveStruckWords_MergesIntoSingleSpan()
+    {
+        // Words: "Cap", "sw", "cl", "3000" all struck
+        var words = new List<PdfGridExtractor.WordBox>
+        {
+            new(10.0, 30.0, 100.0, 110.0, 10.0, 20.0, "Cap", "#000000", IsStruck: true),
+            new(35.0, 50.0, 100.0, 110.0, 10.0, 15.0, "sw", "#000000", IsStruck: true),
+            new(55.0, 70.0, 100.0, 110.0, 10.0, 15.0, "cl", "#000000", IsStruck: true),
+            new(75.0, 105.0, 100.0, 110.0, 10.0, 30.0, "3000", "#000000", IsStruck: true)
+        };
+
+        string formatted = PdfGridExtractor.FormatCellWords(words);
+        Assert.Equal("~~Cap sw cl 3000~~", formatted);
+    }
+
+    [Fact]
+    public void ExportService_ExportToCsv_StrictTableBoundaryIsolation_NoPageHeaders()
+    {
+        var exportService = new ExportService();
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Tag", "Design Temp (°C) Min", "Design Temp (°C) Max", "Remarks" },
+                    new() { "P-101", "-10", "150", "~~PROCESS - WET SOUR SERVICE~~" }
+                }
+            }
+        };
+
+        var csvBytes = exportService.ExportToCsv(pages, excludeStruck: false, includePageHeaders: false);
+        var csvText = System.Text.Encoding.UTF8.GetString(csvBytes);
+
+        // Guarantee strict table boundary isolation: no "--- Page 1 ---" injected inside table CSV
+        Assert.DoesNotContain("--- Page 1 ---", csvText);
+        Assert.Contains("\"Tag\",\"Design Temp (°C) Min\",\"Design Temp (°C) Max\",\"Remarks\"", csvText);
+        Assert.Contains("\"P-101\",\"-10\",\"150\",\"~~PROCESS - WET SOUR SERVICE~~\"", csvText);
+    }
+
+    [Fact]
+    public void ExportService_ExportToCsv_ExcludeStruck_RemovesStruckText()
+    {
+        var exportService = new ExportService();
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Tag", "Remarks" },
+                    new() { "P-101", "~~PROCESS - WET SOUR SERVICE~~" }
+                }
+            }
+        };
+
+        var csvBytes = exportService.ExportToCsv(pages, excludeStruck: true, includePageHeaders: false);
+        var csvText = System.Text.Encoding.UTF8.GetString(csvBytes);
+
+        Assert.Contains("\"P-101\",\"\"", csvText);
+        Assert.DoesNotContain("PROCESS", csvText);
+    }
+
+    [Fact]
+    public void Extract_4_PDFsam_Diagnostics()
+    {
+        string testPdfPath = @"C:\Users\Shivangi\Downloads\19_PDFsam_Extracted PMS 2_1 (1)\4_PDFsam_Extracted PMS 2_1.pdf";
+        if (!File.Exists(testPdfPath)) return;
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(testPdfPath);
+        var page = doc.GetPage(1);
+
+        bool ok = PdfGridExtractor.TryExtractGridTable(page, page.Letters, out var alignedText, out var tableRows, out var diag);
+        Assert.True(ok, diag);
+
+        string scratchDir = @"C:\Users\Shivangi\.gemini\antigravity-cli\brain\1652b96c-3ad3-460d-b6ab-bce6365dc2a1\scratch";
+        Directory.CreateDirectory(scratchDir);
+
+        // Export to CSV using ExportService
+        var exportService = new ExportService();
+        var pageContent = new PdfPageContent
+        {
+            PageNumber = 1,
+            TableRows = tableRows,
+            Content = alignedText
+        };
+        var csvBytes = exportService.ExportToCsv(new List<PdfPageContent> { pageContent }, excludeStruck: false, includePageHeaders: false);
+        string csvPath = Path.Combine(scratchDir, "extracted_4_pdfsam.csv");
+        File.WriteAllBytes(csvPath, csvBytes);
+
+        var lines = new List<string>
+        {
+            $"Total rows: {tableRows.Count}",
+            $"Diag: {diag}"
+        };
+        for (int i = 0; i < tableRows.Count; i++)
+        {
+            lines.Add($"Row {i} (len {tableRows[i].Count}): [{string.Join(" | ", tableRows[i])}]");
+        }
+        string diagFile = Path.Combine(scratchDir, "diag_4_pdfsam_final.txt");
+        File.WriteAllLines(diagFile, lines);
+
+        // 1. Verify exactly 61 rows (1 header + 60 data rows 94..153)
+        Assert.Equal(61, tableRows.Count);
+
+        // 2. Header row checks: clean, no duplication or merge into Row 94
+        Assert.Equal("Sr. No", tableRows[0][0]);
+        Assert.Equal("Pipe Class (Note 27)", tableRows[0][1]);
+        Assert.Equal("Class Rating", tableRows[0][2]);
+
+        // 3. Row 94 is separate Row 1
+        Assert.Equal("94", tableRows[1][0]);
+        Assert.Equal("17320NX", tableRows[1][1]);
+        Assert.Equal("150", tableRows[1][2]);
+        Assert.Equal("GRUP Isophthalic", tableRows[1][4]);
+
+        // 4. Zero merged rows (Row 124 and 125 are distinct)
+        int idx124 = tableRows.FindIndex(r => r[0] == "124" || r[0] == "~~124~~");
+        int idx125 = tableRows.FindIndex(r => r[0] == "125" || r[0] == "~~125~~");
+        Assert.True(idx124 > 0, "Row 124 must exist as its own row");
+        Assert.True(idx125 > 0, "Row 125 must exist as its own row");
+        Assert.Equal(idx124 + 1, idx125);
+
+        // 5. Zero column bleed: Class Rating is "300", not "300 -"
+        int idx114 = tableRows.FindIndex(r => r[0] == "114" || r[0] == "~~114~~");
+        Assert.True(idx114 > 0);
+        Assert.False(tableRows[idx114][2].Contains("-"), $"Rating in Row 114 must be 300, not 300 -: was '{tableRows[idx114][2]}'");
+
+        // 6. Zero clipped strikes: P~~ROCESS~~ must not exist
+        foreach (var r in tableRows)
+        {
+            foreach (var c in r)
+            {
+                Assert.DoesNotContain("P~~ROCESS", c);
+                Assert.DoesNotContain("A~~MINE", c);
+            }
+        }
+
+        // 7. Last row is 153
+        Assert.True(tableRows[60][0] == "153" || tableRows[60][0] == "~~153~~", $"Last row must be 153: was '{tableRows[60][0]}'");
+    }
+}

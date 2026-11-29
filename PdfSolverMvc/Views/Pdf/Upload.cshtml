@@ -1,0 +1,290 @@
+@model PdfUploadViewModel
+@{
+    ViewData["Title"] = "1. PDF Upload";
+}
+
+<div class="row justify-content-center">
+    <div class="col-lg-9">
+        <div class="card border-0 overflow-hidden mb-4" style="background: linear-gradient(120deg, #0a192f 0%, #00549a 100%); color: #fff;">
+            <div class="card-body p-4 d-flex flex-wrap justify-content-between align-items-center gap-3">
+                <div>
+                    <span class="badge bg-warning text-dark fw-semibold mb-2">ENGINEERING DOCUMENT PIPELINE</span>
+                    <h1 class="h3 fw-bold mb-1">Upload Complex Technical PDFs</h1>
+                    <p class="mb-0 text-white-50 small">
+                        Extracts API 610 datasheets, sparse PMS matrices, multi-column specs, embedded logos/images, and scanned pages locally.
+                    </p>
+                </div>
+                <div class="d-flex flex-wrap gap-2">
+                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
+                        <i class="bi bi-table me-1 text-warning"></i>Grid &amp; Excel
+                    </span>
+                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
+                        <i class="bi bi-images me-1 text-warning"></i>Logos &amp; Images
+                    </span>
+                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
+                        <i class="bi bi-robot me-1 text-warning"></i>Active Model: <strong id="activeModelBadge">@Model.ActiveGeminiModel</strong>
+                    </span>
+                </div>
+            </div>
+        </div>
+
+        <div class="card p-4">
+            <style>
+                .extraction-mode-toolbar {
+                    background: #f8fafc;
+                    border: 1px solid #e2e8f0;
+                    border-radius: 10px;
+                    padding: 8px 14px;
+                    margin-bottom: 16px;
+                }
+
+                .mode-select-compact {
+                    height: 36px;
+                    max-width: 340px;
+                    font-size: 13.5px;
+                    font-weight: 500;
+                    color: #1e293b;
+                    background-color: #ffffff;
+                    border: 1px solid #d0d7de;
+                    border-radius: 8px;
+                    padding: 0 32px 0 12px;
+                    transition: border-color 0.15s ease-in-out, box-shadow 0.15s ease-in-out, background-color 0.15s ease-in-out;
+                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+                    cursor: pointer;
+                }
+
+                .mode-select-compact:hover {
+                    border-color: #00549a;
+                    background-color: #fdfdfe;
+                }
+
+                .mode-select-compact:focus {
+                    border-color: #0d6efd;
+                    box-shadow: 0 0 0 3px rgba(13, 110, 253, 0.18);
+                    outline: none;
+                }
+
+                .ai-model-pill {
+                    background: #ffffff;
+                    border: 1px solid #e2e8f0;
+                    border-radius: 999px;
+                    padding: 4px 12px;
+                    font-size: 12px;
+                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+                }
+
+                .status-pulse-dot {
+                    width: 7px;
+                    height: 7px;
+                    background-color: #10b981;
+                    border-radius: 50%;
+                    display: inline-block;
+                    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
+                }
+
+                @@media (max-width: 768px) {
+                    .extraction-mode-toolbar {
+                        flex-direction: column;
+                        align-items: stretch !important;
+                        gap: 10px !important;
+                    }
+                    .mode-select-compact {
+                        max-width: 100% !important;
+                        width: 100% !important;
+                    }
+                    .ai-model-pill {
+                        justify-content: flex-start;
+                        align-self: flex-start;
+                    }
+                }
+            </style>
+
+            <form asp-action="Upload" method="post" enctype="multipart/form-data" id="uploadForm">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="jobId" id="jobIdInput" />
+                <div asp-validation-summary="ModelOnly" class="text-danger mb-3"></div>
+
+                <!-- Compact Single-Row Extraction Mode & AI Engine Toolbar -->
+                <div class="extraction-mode-toolbar d-flex justify-content-between align-items-center flex-wrap gap-2">
+                    <div class="d-flex align-items-center gap-2 flex-wrap">
+                        <label asp-for="ExtractionMode" class="form-label mb-0 fw-semibold text-nowrap d-flex align-items-center gap-1" style="font-size: 13.5px; color: #1e293b;">
+                            <i class="bi bi-sliders2 text-primary" style="font-size: 14px;"></i>
+                            Extraction Mode:
+                        </label>
+                        <select asp-for="ExtractionMode" class="form-select mode-select-compact" id="modeSelect" aria-label="Extraction Mode">
+                            <option value="1">1) 100% Native: PdfPig + Tesseract (0 AI tokens)</option>
+                            <option value="2" selected>2) Token Saver (default): Native first, AI on issue</option>
+                            <option value="3">3) 10/10 Full AI: Runs Gemini on every page</option>
+                        </select>
+                    </div>
+
+                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" title="Primary model with automatic fallback to gemini-3.5-flash-lite">
+                        <span class="status-pulse-dot" aria-hidden="true"></span>
+                        <span class="text-secondary fw-semibold" style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.3px;">Engine:</span>
+                        <strong class="text-dark font-monospace" style="font-size: 12px; color: #0f172a;">@Model.ActiveGeminiModel</strong>
+                        <span class="text-muted border-start ps-2" style="font-size: 11px; color: #64748b;">
+                            (fallback: gemini-3.5-flash-lite)
+                        </span>
+                    </div>
+                </div>
+
+                <label for="fileInput" class="lt-dropzone d-block text-center p-5 mb-3" id="dropZone">
+                    <div class="mb-2">
+                        <span class="d-inline-flex align-items-center justify-content-center rounded-circle bg-primary bg-opacity-10 text-primary" style="width: 64px; height: 64px;">
+                            <i class="bi bi-cloud-arrow-up-fill fs-2"></i>
+                        </span>
+                    </div>
+                    <h3 class="h5 fw-bold mb-1">Drag &amp; drop PDF files here, or click to browse</h3>
+                    <p class="text-muted small mb-2">Supports single or batch uploads up to 100 MB total</p>
+                    <span class="btn btn-sm btn-outline-primary px-3">Select PDF Files</span>
+                    <input asp-for="Files" id="fileInput" type="file" accept=".pdf,application/pdf" multiple class="d-none" />
+                </label>
+
+                <span asp-validation-for="Files" class="text-danger small d-block mb-3"></span>
+
+                <div id="selectedFilesList" class="mb-3 d-none">
+                    <div class="small fw-semibold text-muted mb-2">Selected Files:</div>
+                    <ul class="list-group list-group-flush border rounded" id="fileItems"></ul>
+                </div>
+
+                <!-- Live Loading Panel -->
+                <div id="progressPanel" class="card border-primary p-4 mb-3 d-none bg-light">
+                    <div class="d-flex justify-content-between align-items-center mb-2">
+                        <h5 class="mb-0 fw-bold text-primary">
+                            <span class="spinner-border spinner-border-sm me-2" role="status"></span>
+                            Extracting PDF Content...
+                        </h5>
+                        <span class="badge bg-dark" id="elapsedTimer">00:00</span>
+                    </div>
+                    <div class="mb-2 small text-muted">
+                        <div><strong>Files:</strong> <span id="progressFilesLabel">None</span></div>
+                        <div><strong>Mode:</strong> <span id="progressModeLabel">Token Saver</span></div>
+                        <div><strong>Status:</strong> <span id="progressPageLabel" class="fw-semibold text-dark">Preparing extraction...</span></div>
+                    </div>
+                    <div class="progress" style="height: 18px;">
+                        <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-primary" role="progressbar" style="width: 10%;">10%</div>
+                    </div>
+                </div>
+
+                <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 pt-2">
+                    <a asp-action="Index" class="btn btn-outline-secondary">
+                        <i class="bi bi-collection me-1"></i>View Document List
+                    </a>
+                    <button type="submit" class="btn btn-primary btn-lg px-4 fw-semibold" id="submitBtn">
+                        <i class="bi bi-cpu me-2"></i>Upload &amp; Extract PDF
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
+@section Scripts {
+    <script>
+        const fileInput = document.getElementById('fileInput');
+        const dropZone = document.getElementById('dropZone');
+        const listWrapper = document.getElementById('selectedFilesList');
+        const fileItems = document.getElementById('fileItems');
+        const modeSelect = document.getElementById('modeSelect');
+
+        function renderFiles(files) {
+            fileItems.innerHTML = '';
+            if (!files || files.length === 0) {
+                listWrapper.classList.add('d-none');
+                return;
+            }
+            listWrapper.classList.remove('d-none');
+            Array.from(files).forEach(f => {
+                const kb = (f.size / 1024).toFixed(1);
+                const li = document.createElement('li');
+                li.className = 'list-group-item d-flex justify-content-between align-items-center small';
+                li.innerHTML = `<span><i class="bi bi-file-earmark-pdf-fill text-danger me-2"></i><strong>${f.name}</strong></span><span class="badge bg-light text-dark border">${kb} KB</span>`;
+                fileItems.appendChild(li);
+            });
+        }
+
+        fileInput.addEventListener('change', () => renderFiles(fileInput.files));
+
+        ['dragenter', 'dragover'].forEach(evt => {
+            dropZone.addEventListener(evt, e => {
+                e.preventDefault();
+                dropZone.classList.add('dragover');
+            });
+        });
+
+        ['dragleave', 'drop'].forEach(evt => {
+            dropZone.addEventListener(evt, e => {
+                e.preventDefault();
+                dropZone.classList.remove('dragover');
+            });
+        });
+
+        dropZone.addEventListener('drop', e => {
+            if (e.dataTransfer.files.length > 0) {
+                fileInput.files = e.dataTransfer.files;
+                renderFiles(fileInput.files);
+            }
+        });
+
+        let pollInterval = null;
+        let timerInterval = null;
+        let startTime = null;
+
+        document.getElementById('uploadForm').addEventListener('submit', function (e) {
+            if (!fileInput.files || fileInput.files.length === 0) {
+                return; // let HTML5 validation handle empty files
+            }
+
+            // Generate jobId
+            const jobId = 'job_' + Math.random().toString(36).substring(2, 12) + Date.now().toString(36);
+            document.getElementById('jobIdInput').value = jobId;
+
+            const btn = document.getElementById('submitBtn');
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Extracting Content...';
+
+            const progressPanel = document.getElementById('progressPanel');
+            progressPanel.classList.remove('d-none');
+
+            const fileNames = Array.from(fileInput.files).map(f => f.name).join(', ');
+            document.getElementById('progressFilesLabel').innerText = fileNames;
+            document.getElementById('progressModeLabel').innerText = modeSelect.options[modeSelect.selectedIndex].text;
+
+            startTime = Date.now();
+            timerInterval = setInterval(() => {
+                const elapsedSec = Math.floor((Date.now() - startTime) / 1000);
+                const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+                const secs = String(elapsedSec % 60).padStart(2, '0');
+                document.getElementById('elapsedTimer').innerText = `${mins}:${secs}`;
+            }, 1000);
+
+            // Poll every ~450ms
+            pollInterval = setInterval(() => {
+                fetch(`/Pdf/Progress?jobId=${jobId}`)
+                    .then(res => res.json())
+                    .then(data => {
+                        if (!data || !data.found) return;
+
+                        if (data.totalPages > 0) {
+                            const cur = data.currentPage;
+                            const tot = data.totalPages;
+                            document.getElementById('progressPageLabel').innerText = `Processing Page ${cur} / ${tot}`;
+                            const pct = Math.max(10, Math.min(100, Math.round((cur / tot) * 100)));
+                            const bar = document.getElementById('progressBar');
+                            bar.style.width = pct + '%';
+                            bar.innerText = pct + '%';
+                        }
+
+                        if (data.isComplete) {
+                            clearInterval(pollInterval);
+                            clearInterval(timerInterval);
+                            document.getElementById('progressBar').style.width = '100%';
+                            document.getElementById('progressBar').innerText = '100%';
+                            document.getElementById('progressPageLabel').innerText = 'Extraction complete! Loading results...';
+                        }
+                    })
+                    .catch(() => {});
+            }, 450);
+        });
+    </script>
+}
