@@ -1,3 +1,11 @@
+@inject Microsoft.Extensions.Configuration.IConfiguration Configuration
+@{
+    var currentAction = ViewContext.RouteData.Values["action"]?.ToString() ?? "";
+    var apiKey = (Configuration["Gemini:ApiKey"] ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? string.Empty).Trim();
+    bool hasApiKey = !string.IsNullOrWhiteSpace(apiKey) && !apiKey.Contains("YOUR_GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase);
+    var activeModel = (Configuration["Gemini:Model"] ?? "gemini-3.8-flash").Trim();
+    var fallbackModel = (Configuration["Gemini:FallbackModel"] ?? "gemini-3.5-flash").Trim();
+}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -6,194 +14,48 @@
     <title>@ViewData["Title"] - L&amp;T Energy Hydrocarbon</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
-    <style>
-        :root {
-            --lt-navy: #0a192f;
-            --lt-blue: #00549a;
-            --lt-blue-light: #0d6efd;
-            --lt-accent: #f59e0b;
-            --lt-bg: #f1f5f9;
-            --lt-border: #e2e8f0;
-        }
-
-        body {
-            font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background-color: var(--lt-bg);
-            color: #1e293b;
-            min-height: 100vh;
-            display: flex;
-            flex-direction: column;
-        }
-
-        .lt-navbar {
-            background: linear-gradient(135deg, #071324 0%, #0d274d 60%, #004682 100%);
-            border-bottom: 3px solid var(--lt-accent);
-            box-shadow: 0 4px 18px rgba(7, 19, 36, 0.22);
-        }
-
-        .lt-brand-badge {
-            display: inline-block;
-            text-decoration: none;
-            color: #ffffff;
-            padding: 0.15rem 0;
-        }
-
-        .lt-brand-badge:hover {
-            color: #ffffff;
-            opacity: 0.95;
-        }
-
-        .lt-brand-title {
-            font-weight: 700;
-            font-size: 1.15rem;
-            letter-spacing: -0.01em;
-            line-height: 1.2;
-            color: #ffffff;
-        }
-
-        .lt-brand-sub {
-            font-size: 0.68rem;
-            color: #93c5fd;
-            letter-spacing: 0.06em;
-            text-transform: uppercase;
-            font-weight: 600;
-            margin-top: 2px;
-        }
-
-        .lt-nav-link {
-            color: rgba(255, 255, 255, 0.85) !important;
-            font-weight: 500;
-            font-size: 0.9rem;
-            padding: 0.5rem 0.95rem !important;
-            border-radius: 999px;
-            transition: all 0.18s ease;
-        }
-
-        .lt-nav-link:hover {
-            color: #ffffff !important;
-            background-color: rgba(255, 255, 255, 0.12);
-        }
-
-        .lt-nav-link.active {
-            color: #ffffff !important;
-            background-color: rgba(255, 255, 255, 0.2);
-            box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
-        }
-
-        .lt-author-pill {
-            background: rgba(255, 255, 255, 0.1);
-            border: 1px solid rgba(255, 255, 255, 0.2);
-            color: #f8fafc;
-            padding: 0.35rem 0.85rem;
-            border-radius: 999px;
-            font-size: 0.8rem;
-            font-weight: 500;
-            display: inline-flex;
-            align-items: center;
-            gap: 0.45rem;
-            white-space: nowrap;
-        }
-
-        .lt-author-pill i {
-            color: var(--lt-accent);
-        }
-
-        .card {
-            border: 1px solid var(--lt-border);
-            border-radius: 0.85rem;
-            box-shadow: 0 4px 14px rgba(15, 23, 42, 0.04);
-        }
-
-        .lt-kpi-card {
-            border-left: 4px solid var(--lt-blue);
-            transition: transform 0.15s ease, box-shadow 0.15s ease;
-        }
-
-        .lt-kpi-card:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 8px 20px rgba(15, 23, 42, 0.07);
-        }
-
-        .lt-dropzone {
-            border: 2px dashed #94a3b8;
-            border-radius: 0.85rem;
-            background: #f8fafc;
-            transition: all 0.2s ease;
-            cursor: pointer;
-        }
-
-        .lt-dropzone:hover, .lt-dropzone.dragover {
-            border-color: var(--lt-blue);
-            background: #eff6ff;
-        }
-
-        .lt-tabs .nav-link {
-            border: none;
-            color: #475569;
-            font-weight: 600;
-            font-size: 0.9rem;
-            padding: 0.65rem 1.15rem;
-            border-radius: 0.6rem;
-        }
-
-        .lt-tabs .nav-link.active {
-            background-color: var(--lt-navy);
-            color: #ffffff;
-            box-shadow: 0 2px 8px rgba(10, 25, 47, 0.2);
-        }
-
-        pre, code {
-            font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-        }
-
-        .lt-footer {
-            margin-top: auto;
-            background: #ffffff;
-            border-top: 1px solid var(--lt-border);
-            font-size: 0.82rem;
-            color: #64748b;
-        }
-    </style>
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
 </head>
 <body>
-    <nav class="navbar navbar-expand-lg navbar-dark lt-navbar py-2 mb-4">
-        <div class="container">
+    <header class="lt-navbar">
+        <div class="lt-navbar-inner">
             <a class="lt-brand-badge" asp-controller="Pdf" asp-action="Upload">
-                <div class="lt-brand-title">L&amp;T Energy Hydrocarbon</div>
-                <div class="lt-brand-sub">Datasheet, Grid, OCR &amp; Image Extractor</div>
+                <span class="lt-brand-title">L&amp;T Energy Hydrocarbon</span>
+                <span class="lt-brand-sub">DATASHEET, GRID &amp; REVISION EXTRACTOR</span>
             </a>
 
-            <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#mainNav">
-                <span class="navbar-toggler-icon"></span>
-            </button>
+            <ul class="lt-top-nav-links">
+                <li>
+                    <a class="lt-nav-link @(currentAction == "Upload" ? "active" : "")"
+                       asp-controller="Pdf" asp-action="Upload">
+                        <i class="bi bi-cloud-arrow-up"></i>
+                        <span>1. PDF Upload</span>
+                    </a>
+                </li>
+                <li>
+                    <a class="lt-nav-link @(currentAction is "Index" or "Details" ? "active" : "")"
+                       asp-controller="Pdf" asp-action="Index">
+                        <i class="bi bi-collection"></i>
+                        <span>2. List Information</span>
+                    </a>
+                </li>
+            </ul>
 
-            <div class="collapse navbar-collapse" id="mainNav">
-                <ul class="navbar-nav mx-auto gap-1 my-2 my-lg-0">
-                    <li class="nav-item">
-                        <a class="nav-link lt-nav-link @(ViewContext.RouteData.Values["action"]?.ToString() == "Upload" ? "active" : "")"
-                           asp-controller="Pdf" asp-action="Upload">
-                            <i class="bi bi-cloud-arrow-up me-1"></i>1. PDF Upload
-                        </a>
-                    </li>
-                    <li class="nav-item">
-                        <a class="nav-link lt-nav-link @(ViewContext.RouteData.Values["action"]?.ToString() == "Index" ? "active" : "")"
-                           asp-controller="Pdf" asp-action="Index">
-                            <i class="bi bi-collection me-1"></i>2. List Information
-                        </a>
-                    </li>
-                </ul>
+            <div class="lt-topbar-right">
+                <span class="lt-status-pill">
+                    <i class="bi @(hasApiKey ? "bi-stars text-warning" : "bi-shield-check text-info")"></i>
+                    <span>@(hasApiKey ? "Hybrid Token-Saver" : "Local PDF Processing")</span>
+                </span>
 
-                <div class="d-flex align-items-center">
-                    <span class="lt-author-pill">
-                        <i class="bi bi-shield-check"></i>
-                        <span>Local PDF Processing</span>
-                    </span>
-                </div>
+                <button type="button" class="lt-api-settings-btn" data-bs-toggle="modal" data-bs-target="#apiKeyStatusModal" title="AI &amp; API Key Settings">
+                    <i class="bi @(hasApiKey ? "bi-key-fill text-success" : "bi-key text-warning")"></i>
+                    <span>API Key</span>
+                </button>
             </div>
         </div>
-    </nav>
+    </header>
 
-    <main class="container pb-5">
+    <main class="lt-page-container">
         @if (TempData["Success"] != null)
         {
             <div class="alert alert-success alert-dismissible fade show shadow-sm border-0" role="alert">
@@ -212,11 +74,48 @@
         @RenderBody()
     </main>
 
-    <footer class="lt-footer py-3">
-        <div class="container d-flex flex-wrap justify-content-between align-items-center gap-2">
+    <footer class="lt-footer">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mx-auto" style="max-width: 1440px;">
             <span><strong>Larsen &amp; Toubro</strong> &middot; Engineering Document Extraction System</span>
+            <span>L&amp;T Energy Hydrocarbon</span>
         </div>
     </footer>
+
+    <!-- API Key & Engine Status Modal -->
+    <div class="modal fade" id="apiKeyStatusModal" tabindex="-1" aria-labelledby="apiKeyStatusModalLabel" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <div class="modal-content border-0 shadow">
+                <div class="modal-header" style="background-color: #162238; color: #ffffff;">
+                    <h5 class="modal-title fs-6 fw-bold" id="apiKeyStatusModalLabel">
+                        <i class="bi bi-key-fill text-warning me-2"></i>AI Engine &amp; API Key Status
+                    </h5>
+                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
+                </div>
+                <div class="modal-body small">
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
+                        <span class="text-muted fw-semibold">Gemini API Key</span>
+                        <span class="badge @(hasApiKey ? "bg-success" : "bg-warning text-dark")">
+                            @(hasApiKey ? "Configured" : "Not Configured (Local Only)")
+                        </span>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
+                        <span class="text-muted fw-semibold">Primary Model</span>
+                        <code class="text-dark fw-semibold">@activeModel</code>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
+                        <span class="text-muted fw-semibold">Fallback Model</span>
+                        <code class="text-dark fw-semibold">@fallbackModel</code>
+                    </div>
+                    <div class="pt-3 text-muted">
+                        Digital PDFs run deterministically via <strong>PdfPig 3-Grid</strong> (0 AI tokens). Set <code>Gemini:ApiKey</code> in <code>appsettings.Development.json</code> or the <code>GEMINI_API_KEY</code> environment variable to enable scanned/vision fallback.
+                    </div>
+                </div>
+                <div class="modal-footer border-top-0">
+                    <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Close</button>
+                </div>
+            </div>
+        </div>
+    </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     @await RenderSectionAsync("Scripts", required: false)

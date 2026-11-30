@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.RegularExpressions;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
 
@@ -9,12 +10,17 @@ namespace PdfSolverMvc.Services;
 /// Features:
 /// - Exact table grid detection and character isolation (zero row/column bleed).
 /// - Multi-row merged header concatenation (e.g., 'Design Temp (°C) Min' and 'Design Temp (°C) Max').
+/// - Zero-drop orphan word snapping (100% word retention inside table bounds).
+/// - Running header/footer isolation and empty spacer column removal.
 /// - Row-level consistency enforcement on deleted rows.
-/// - Strict table boundary isolation (no outside page header/footer contamination).
 /// </summary>
 public static class PdfPigGridExtractor
 {
     public sealed record VerticalLineSegment(double X, double YBottom, double YTop);
+
+    private static readonly Regex RunningHeaderFooterRegex = new(
+        @"^(?:DEP\b.*\b|Page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|M\d[A-Z0-9-]{4,}.*|Metric\s+units\b.*)$",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>
     /// Primary grid table extractor. Strictly isolates table boundaries (zero fake footer/header data rows),
@@ -32,7 +38,8 @@ public static class PdfPigGridExtractor
         tableRows = new List<List<string>>();
         diagnostics = null;
 
-        if (letters.Count == 0 || page.Paths == null || page.Paths.Count == 0)
+        var paths = PdfPigStrikethroughService.GetPagePaths(page);
+        if (letters.Count == 0 || paths == null || paths.Count == 0)
         {
             return false;
         }
@@ -58,7 +65,7 @@ public static class PdfPigGridExtractor
             }
         }
 
-        foreach (var path in page.Paths)
+        foreach (var path in paths)
         {
             var pathRect = path.GetBoundingRectangle();
             if (pathRect != null) InspectRect(pathRect.Value);
@@ -111,18 +118,35 @@ public static class PdfPigGridExtractor
         double tableRight = colLines[^1];
 
         // STRICT TABLE BOUNDARY ISOLATION:
-        // Exclude words outside [tableLeft, tableRight] x [tableBottom, tableTop].
+        // Exclude words outside [tableLeft - 2, tableRight + 2] x [tableBottom - 2, tableTop + 2].
         // Footers and outside margins are strictly isolated outside!
         var tableWords = allWords.Where(w =>
         {
             double cy = (w.Bottom + w.Top) / 2.0;
             double cx = (w.Left + w.Right) / 2.0;
-            return cy <= tableTop && cy >= tableBottom &&
-                   cx >= tableLeft && cx <= tableRight;
+            return cy <= tableTop + 2.0 && cy >= tableBottom - 2.0 &&
+                   cx >= tableLeft - 2.0 && cx <= tableRight + 2.0;
         }).ToList();
 
         int numCols = colLines.Count - 1;
+        var assignedWords = new HashSet<PdfPigStrikethroughService.WordBox>();
         var extractedGrid = new List<List<string>>();
+        var rowBands = new List<(double YTop, double YBot, List<List<PdfPigStrikethroughService.WordBox>> CellWordLists)>();
+
+        int ResolveColIndex(double cx)
+        {
+            if (cx < colLines[0]) return 0;
+            if (cx >= colLines[^1]) return numCols - 1;
+            for (int c = 0; c < numCols; c++)
+            {
+                bool isLast = c == numCols - 1;
+                if (cx >= colLines[c] && (isLast ? cx <= colLines[c + 1] : cx < colLines[c + 1]))
+                {
+                    return c;
+                }
+            }
+            return numCols - 1;
+        }
 
         // 1. Extract Header Row from band [rowLines[1], rowLines[0]]
         // Multi-Row Merged Header Concatenation:
@@ -136,25 +160,24 @@ public static class PdfPigGridExtractor
         var headerWords = tableWords.Where(w =>
         {
             double cy = (w.Bottom + w.Top) / 2.0;
-            return cy >= hBot && cy <= hTop;
+            return cy >= hBot && cy <= hTop + 2.0;
         }).ToList();
 
-        var headerCells = new List<string>(numCols);
+        var headerCellWordLists = Enumerable.Range(0, numCols)
+            .Select(_ => new List<PdfPigStrikethroughService.WordBox>())
+            .ToList();
 
-        // First pass: extract raw column words for upper tier (parent candidates) and lower tier (sub-columns)
-        for (int c = 0; c < numCols; c++)
+        foreach (var hw in headerWords)
         {
-            double xLeft = colLines[c];
-            double xRight = colLines[c + 1];
-
-            var colHeaderWords = headerWords.Where(w =>
-            {
-                double cx = (w.Left + w.Right) / 2.0;
-                return cx >= xLeft && (c == numCols - 1 ? cx <= xRight : cx < xRight);
-            }).ToList();
-
-            headerCells.Add(PdfPigStrikethroughService.FormatCellWords(colHeaderWords));
+            double cx = (hw.Left + hw.Right) / 2.0;
+            int col = ResolveColIndex(cx);
+            headerCellWordLists[col].Add(hw);
+            assignedWords.Add(hw);
         }
+
+        var headerCells = headerCellWordLists
+            .Select(PdfPigStrikethroughService.FormatCellWords)
+            .ToList();
 
         // Multi-Row Merged Header Resolution:
         // Check for parent headers in the upper half of the header band that span across columns
@@ -212,18 +235,16 @@ public static class PdfPigGridExtractor
         if (headerCells.Any(s => !string.IsNullOrWhiteSpace(s)))
         {
             extractedGrid.Add(headerCells);
+            rowBands.Add((hTop + 2.0, hBot, headerCellWordLists));
         }
 
         // 2. Extract regular data rows from rowLines[1] down to rowLines[^1]
-        // Every word is assigned strictly to ONE row using gridH[r+1] <= centerY < gridH[r]
-        // and strictly to ONE column using gridV[c] <= centerX < gridV[c+1] with ZERO bleed!
         for (int r = 1; r < rowLines.Count - 1; r++)
         {
             double yTop = rowLines[r];
-            double yBot = rowLines[r + 1];
-            if (yTop - yBot < 2.0) continue;
+            double yBot = r == rowLines.Count - 2 ? rowLines[r + 1] - 2.0 : rowLines[r + 1];
 
-            var rowWords = tableWords.Where(w =>
+            var rowWords = tableWords.Where(w => !assignedWords.Contains(w)).Where(w =>
             {
                 double cy = (w.Bottom + w.Top) / 2.0;
                 return cy >= yBot && cy < yTop;
@@ -231,24 +252,85 @@ public static class PdfPigGridExtractor
 
             if (rowWords.Count == 0) continue;
 
-            var cells = new List<string>(numCols);
-            for (int c = 0; c < numCols; c++)
+            var cellWordLists = Enumerable.Range(0, numCols)
+                .Select(_ => new List<PdfPigStrikethroughService.WordBox>())
+                .ToList();
+
+            foreach (var rw in rowWords)
             {
-                double xLeft = colLines[c];
-                double xRight = colLines[c + 1];
-
-                var cellWords = rowWords.Where(w =>
-                {
-                    double cx = (w.Left + w.Right) / 2.0;
-                    return cx >= xLeft && (c == numCols - 1 ? cx <= xRight : cx < xRight);
-                }).ToList();
-
-                cells.Add(PdfPigStrikethroughService.FormatCellWords(cellWords));
+                double cx = (rw.Left + rw.Right) / 2.0;
+                int col = ResolveColIndex(cx);
+                cellWordLists[col].Add(rw);
+                assignedWords.Add(rw);
             }
+
+            var cells = cellWordLists
+                .Select(PdfPigStrikethroughService.FormatCellWords)
+                .ToList();
 
             if (cells.Any(s => !string.IsNullOrWhiteSpace(s)))
             {
                 extractedGrid.Add(cells);
+                rowBands.Add((yTop, yBot, cellWordLists));
+            }
+        }
+
+        // 3. Zero-Drop Guarantee (Orphan Word Check): snap any unassigned table word to its nearest (Row, Col) cell
+        var orphanWords = tableWords.Where(w => !assignedWords.Contains(w)).ToList();
+        if (orphanWords.Count > 0 && rowBands.Count > 0)
+        {
+            foreach (var ow in orphanWords)
+            {
+                double cy = (ow.Bottom + ow.Top) / 2.0;
+                double cx = (ow.Left + ow.Right) / 2.0;
+                int bestRowIdx = 0;
+                double bestDist = double.MaxValue;
+                for (int ri = 0; ri < rowBands.Count; ri++)
+                {
+                    double midY = (rowBands[ri].YTop + rowBands[ri].YBot) / 2.0;
+                    double dist = Math.Abs(midY - cy);
+                    if (dist < bestDist)
+                    {
+                        bestDist = dist;
+                        bestRowIdx = ri;
+                    }
+                }
+
+                int bestCol = ResolveColIndex(cx);
+                rowBands[bestRowIdx].CellWordLists[bestCol].Add(ow);
+                extractedGrid[bestRowIdx][bestCol] = PdfPigStrikethroughService.FormatCellWords(rowBands[bestRowIdx].CellWordLists[bestCol]);
+                assignedWords.Add(ow);
+            }
+        }
+
+        // 4. Separate running header/footer rows if any slipped inside the outer band
+        var metadataNotes = new List<string>();
+        if (extractedGrid.Count > 2)
+        {
+            var firstNonEmpty = extractedGrid[0].Count(c => !string.IsNullOrWhiteSpace(c));
+            var secondNonEmpty = extractedGrid[1].Count(c => !string.IsNullOrWhiteSpace(c));
+            var firstJoined = string.Join(" ", extractedGrid[0].Where(c => !string.IsNullOrWhiteSpace(c))).Trim();
+            if (firstNonEmpty == 1 && secondNonEmpty >= 3 && RunningHeaderFooterRegex.IsMatch(firstJoined))
+            {
+                metadataNotes.Add($"Header: {firstJoined}");
+                extractedGrid.RemoveAt(0);
+                rowBands.RemoveAt(0);
+            }
+        }
+        while (extractedGrid.Count > 1)
+        {
+            var lastRow = extractedGrid[^1];
+            var lastNonEmpty = lastRow.Count(c => !string.IsNullOrWhiteSpace(c));
+            var lastJoined = string.Join(" ", lastRow.Where(c => !string.IsNullOrWhiteSpace(c))).Trim();
+            if (lastNonEmpty <= 2 && RunningHeaderFooterRegex.IsMatch(lastJoined))
+            {
+                metadataNotes.Add($"Footer: {lastJoined}");
+                extractedGrid.RemoveAt(extractedGrid.Count - 1);
+                rowBands.RemoveAt(rowBands.Count - 1);
+            }
+            else
+            {
+                break;
             }
         }
 
@@ -257,15 +339,66 @@ public static class PdfPigGridExtractor
             return false;
         }
 
-        // 3. Apply Row-Level Consistency Rule across all extracted rows
-        PdfPigStrikethroughService.ApplyRowLevelConsistency(extractedGrid);
-
-        // Column normalization
+        // 5. Trim completely empty leading/trailing spacer columns
         int maxCols = extractedGrid.Max(r => r.Count);
         foreach (var r in extractedGrid)
         {
             while (r.Count < maxCols) r.Add(string.Empty);
         }
+
+        int firstActiveCol = 0;
+        while (firstActiveCol < maxCols && extractedGrid.All(r => string.IsNullOrWhiteSpace(r[firstActiveCol])))
+        {
+            firstActiveCol++;
+        }
+        int lastActiveCol = maxCols - 1;
+        while (lastActiveCol >= firstActiveCol && extractedGrid.All(r => string.IsNullOrWhiteSpace(r[lastActiveCol])))
+        {
+            lastActiveCol--;
+        }
+        if (firstActiveCol > 0 || lastActiveCol < maxCols - 1)
+        {
+            int trimmedCols = lastActiveCol - firstActiveCol + 1;
+            if (trimmedCols > 0)
+            {
+                extractedGrid = extractedGrid
+                    .Select(r => r.GetRange(firstActiveCol, trimmedCols))
+                    .ToList();
+                maxCols = trimmedCols;
+            }
+        }
+
+        // 6. Item description horizontal strike/line check before Row-Level Consistency Pass
+        int descCol = -1;
+        for (int c = 0; c < extractedGrid[0].Count; c++)
+        {
+            if (extractedGrid[0][c].Contains("description", StringComparison.OrdinalIgnoreCase))
+            {
+                descCol = c;
+                break;
+            }
+        }
+        if (descCol >= 0 && descCol + firstActiveCol < colLines.Count - 1 && strikeSegments.Count > 0)
+        {
+            double descLeft = colLines[descCol + firstActiveCol];
+            double descRight = colLines[descCol + firstActiveCol + 1];
+            for (int r = 1; r < Math.Min(extractedGrid.Count, rowBands.Count); r++)
+            {
+                var cell = extractedGrid[r][descCol];
+                if (string.IsNullOrWhiteSpace(cell) || cell.Contains("~~")) continue;
+                var band = rowBands[r];
+                bool hasStrikeInDesc = strikeSegments.Any(s =>
+                    s.CenterY >= band.YBot && s.CenterY <= band.YTop &&
+                    Math.Max(0.0, Math.Min(s.Right, descRight) - Math.Max(s.Left, descLeft)) >= Math.Min(12.0, (descRight - descLeft) * 0.35));
+                if (hasStrikeInDesc)
+                {
+                    extractedGrid[r][descCol] = PdfPigStrikethroughService.NormalizeCellText($"~~{cell.Trim()}~~");
+                }
+            }
+        }
+
+        // 7. Apply Row-Level Consistency Rule across all extracted rows
+        PdfPigStrikethroughService.ApplyRowLevelConsistency(extractedGrid);
 
         tableRows = extractedGrid;
 
@@ -280,7 +413,8 @@ public static class PdfPigGridExtractor
         }
         alignedText = sb.ToString().Trim();
 
-        diagnostics = $"GridTable extracted: {tableRows.Count} rows, {maxCols} cols. Strikethrough segments: {strikeSegments.Count}.";
+        var metaSuffix = metadataNotes.Count > 0 ? $" {string.Join("; ", metadataNotes)}." : string.Empty;
+        diagnostics = $"GridTable extracted: {tableRows.Count} rows, {maxCols} cols. Strikethrough segments: {strikeSegments.Count}. Table words retained: {assignedWords.Count}/{tableWords.Count}.{metaSuffix}";
         return true;
     }
 

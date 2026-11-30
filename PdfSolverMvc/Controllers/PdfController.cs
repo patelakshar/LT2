@@ -140,13 +140,29 @@ public class PdfController : Controller
 
             var imageFolder = GetImageFolderForStoredFile(storedFileName);
 
-            var extraction = await _extractionService.ExtractAsync(
-                fullPath,
-                model.ExtractionMode,
-                imageFolder,
-                jobId,
-                null,
-                cancellationToken);
+            PdfExtractionResult extraction;
+            try
+            {
+                extraction = await _extractionService.ExtractAsync(
+                    fullPath,
+                    model.ExtractionMode,
+                    imageFolder,
+                    jobId,
+                    null,
+                    cancellationToken);
+            }
+            catch
+            {
+                TryDeleteFileAndImages(fullPath, imageFolder);
+                throw;
+            }
+
+            if (extraction.Status == "Error")
+            {
+                TryDeleteFileAndImages(fullPath, imageFolder);
+                warnings.Add($"Failed to process '{file.FileName}': {extraction.Notes}");
+                continue;
+            }
 
             var record = new PdfDocumentRecord
             {
@@ -173,6 +189,8 @@ public class PdfController : Controller
             await _db.SaveChangesAsync(cancellationToken);
             createdIds.Add(record.Id);
         }
+
+        await CleanupStaleTempAndCacheFilesAsync(uploadFolder, cancellationToken);
 
         if (!string.IsNullOrWhiteSpace(jobId))
         {
@@ -434,5 +452,81 @@ public class PdfController : Controller
     public IActionResult Error()
     {
         return Content("An unexpected error occurred while processing your request.");
+    }
+
+    private static void TryDeleteFileAndImages(string pdfPath, string imageFolder)
+    {
+        try
+        {
+            if (System.IO.File.Exists(pdfPath))
+            {
+                System.IO.File.Delete(pdfPath);
+            }
+            if (Directory.Exists(imageFolder))
+            {
+                Directory.Delete(imageFolder, recursive: true);
+            }
+        }
+        catch
+        {
+            // Ignore temp cleanup errors
+        }
+    }
+
+    private async Task CleanupStaleTempAndCacheFilesAsync(string uploadFolder, CancellationToken cancellationToken)
+    {
+        try
+        {
+            if (!Directory.Exists(uploadFolder)) return;
+
+            var cacheFile = Path.Combine(uploadFolder, "layout_patterns.json");
+            if (System.IO.File.Exists(cacheFile))
+            {
+                System.IO.File.Delete(cacheFile);
+            }
+
+            var knownStoredFiles = await _db.PdfDocuments
+                .Select(d => d.StoredFileName)
+                .ToListAsync(cancellationToken);
+            var knownSet = new HashSet<string>(knownStoredFiles, StringComparer.OrdinalIgnoreCase);
+            var knownKeys = new HashSet<string>(
+                knownStoredFiles.Select(f => f.Split('_')[0]),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (var file in Directory.GetFiles(uploadFolder))
+            {
+                var name = Path.GetFileName(file);
+                if (name.Equals(".gitkeep", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!knownSet.Contains(name))
+                {
+                    var age = DateTime.UtcNow - System.IO.File.GetLastWriteTimeUtc(file);
+                    if (age.TotalMinutes >= 10 || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+                    {
+                        System.IO.File.Delete(file);
+                    }
+                }
+            }
+
+            var imagesRoot = Path.Combine(uploadFolder, "ExtractedImages");
+            if (Directory.Exists(imagesRoot))
+            {
+                foreach (var dir in Directory.GetDirectories(imagesRoot))
+                {
+                    var key = Path.GetFileName(dir);
+                    if (!knownKeys.Contains(key))
+                    {
+                        var age = DateTime.UtcNow - Directory.GetLastWriteTimeUtc(dir);
+                        if (age.TotalMinutes >= 10)
+                        {
+                            Directory.Delete(dir, recursive: true);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort stale file cleanup
+        }
     }
 }

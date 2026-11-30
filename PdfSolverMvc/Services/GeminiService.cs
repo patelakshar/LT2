@@ -40,7 +40,7 @@ public sealed class GeminiService : IGeminiService
             _apiKey = TryReadKeyFromDevSettings(env.ContentRootPath);
         }
         _model = (configuration["Gemini:Model"] ?? "gemini-3.8-flash").Trim();
-        _fallbackModel = (configuration["Gemini:FallbackModel"] ?? "gemini-3.5-flash-lite").Trim();
+        _fallbackModel = (configuration["Gemini:FallbackModel"] ?? "gemini-3.5-flash").Trim();
         _enabled = configuration.GetValue<bool?>("Gemini:Enabled") ?? true;
         _renderDpi = Math.Clamp(configuration.GetValue<int?>("Gemini:RenderDpi") ?? 200, 120, 300);
         _analyzerDpi = Math.Clamp(configuration.GetValue<int?>("Gemini:AnalyzerDpi") ?? 110, 80, 160);
@@ -48,7 +48,7 @@ public sealed class GeminiService : IGeminiService
         _layoutCachePath = Path.Combine(env.ContentRootPath, "UploadedPdfs", "layout_patterns.json");
         _logger = logger;
 
-        LoadLayoutCache();
+        CleanupStaleCacheFile();
     }
 
     public bool IsConfigured => _enabled && !string.IsNullOrWhiteSpace(_apiKey);
@@ -115,7 +115,7 @@ public sealed class GeminiService : IGeminiService
                     temperature = 0.0,
                     maxOutputTokens = 512,
                     responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingBudget = 0 }
+                    thinkingConfig = new { thinkingLevel = "LOW" }
                 }
             };
 
@@ -220,7 +220,7 @@ public sealed class GeminiService : IGeminiService
                     temperature = 0.0,
                     maxOutputTokens = _maxOutputTokens,
                     responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingBudget = 0 }
+                    thinkingConfig = new { thinkingLevel = "LOW" }
                 }
             };
 
@@ -269,7 +269,7 @@ public sealed class GeminiService : IGeminiService
                     temperature = 0.0,
                     maxOutputTokens = _maxOutputTokens,
                     responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingBudget = 0 }
+                    thinkingConfig = new { thinkingLevel = "LOW" }
                 }
             };
 
@@ -380,42 +380,51 @@ public sealed class GeminiService : IGeminiService
             }
 
             var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(modelName)}:generateContent";
-            using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-            request.Headers.Add("x-goog-api-key", _apiKey);
-            request.Content = new StringContent(serializedPayload, Encoding.UTF8, "application/json");
-
-            using var response = await _httpClient.SendAsync(request, cancellationToken);
-            var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-            if (!response.IsSuccessStatusCode)
+            try
             {
-                int status = (int)response.StatusCode;
-                bool isTransient = status is 429 or 500 or 503 or 504;
+                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+                request.Headers.Add("x-goog-api-key", _apiKey);
+                request.Content = new StringContent(serializedPayload, Encoding.UTF8, "application/json");
 
-                if (isTransient && i < attempts.Count - 1)
+                using var response = await _httpClient.SendAsync(request, cancellationToken);
+                var body = await response.Content.ReadAsStringAsync(cancellationToken);
+
+                if (!response.IsSuccessStatusCode)
                 {
-                    continue;
+                    int status = (int)response.StatusCode;
+                    bool shouldFallback = status is 429 or 500 or 502 or 503 or 504 ||
+                                          (!modelName.Equals(_fallbackModel, StringComparison.OrdinalIgnoreCase) && status >= 400);
+
+                    if (shouldFallback && i < attempts.Count - 1)
+                    {
+                        _logger.LogWarning("Gemini {Model} returned HTTP {Status} ({Tag}); retrying/falling back.", modelName, status, tag);
+                        continue;
+                    }
+
+                    throw new InvalidOperationException($"Gemini API request failed with HTTP {status}: {body}");
                 }
 
-                throw new InvalidOperationException($"Gemini API request failed with HTTP {status}: {body}");
-            }
+                using var doc = JsonDocument.Parse(body);
 
-            using var doc = JsonDocument.Parse(body);
-
-            string? text = null;
-            if (doc.RootElement.TryGetProperty("candidates", out var candidates) && candidates.GetArrayLength() > 0)
-            {
-                var cand = candidates[0];
-                if (cand.TryGetProperty("content", out var contentEl) &&
-                    contentEl.TryGetProperty("parts", out var parts) && parts.GetArrayLength() > 0 &&
-                    parts[0].TryGetProperty("text", out var textEl))
+                string? text = null;
+                if (doc.RootElement.TryGetProperty("candidates", out var candidates) && candidates.GetArrayLength() > 0)
                 {
-                    text = textEl.GetString();
+                    var cand = candidates[0];
+                    if (cand.TryGetProperty("content", out var contentEl) &&
+                        contentEl.TryGetProperty("parts", out var parts) && parts.GetArrayLength() > 0 &&
+                        parts[0].TryGetProperty("text", out var textEl))
+                    {
+                        text = textEl.GetString();
+                    }
                 }
-            }
 
-            var usage = ParseUsageMetadata(doc.RootElement, modelName);
-            return (text, usage);
+                var usage = ParseUsageMetadata(doc.RootElement, modelName);
+                return (text, usage);
+            }
+            catch (Exception ex) when ((ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested)) && i < attempts.Count - 1)
+            {
+                _logger.LogWarning(ex, "Gemini {Model} timed out or failed ({Tag}); retrying/falling back.", modelName, tag);
+            }
         }
 
         return (null, null);
@@ -446,38 +455,24 @@ public sealed class GeminiService : IGeminiService
         };
     }
 
-    private void LoadLayoutCache()
+    private void CleanupStaleCacheFile()
     {
         try
         {
-            if (!File.Exists(_layoutCachePath)) return;
-            var json = File.ReadAllText(_layoutCachePath);
-            var dict = JsonSerializer.Deserialize<Dictionary<string, PageLayoutPlan>>(json, JsonOptions);
-            if (dict == null) return;
-            foreach (var kv in dict)
+            if (File.Exists(_layoutCachePath))
             {
-                _layoutCache[kv.Key] = kv.Value;
+                File.Delete(_layoutCachePath);
             }
         }
         catch
         {
-            // Ignore corrupt cache file
+            // Ignore cleanup errors
         }
     }
 
     private void SaveLayoutCache()
     {
-        try
-        {
-            var dir = Path.GetDirectoryName(_layoutCachePath);
-            if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
-            var json = JsonSerializer.Serialize(_layoutCache.ToDictionary(k => k.Key, v => v.Value));
-            File.WriteAllText(_layoutCachePath, json);
-        }
-        catch
-        {
-            // Ignore disk cache write errors
-        }
+        // Keep layout cache strictly in-memory so no stale cache files accumulate on disk.
     }
 
     private static string TryReadKeyFromDevSettings(string contentRootPath)

@@ -142,9 +142,10 @@ public class PdfExtractionService : IPdfExtractionService
 
                 if (selectableChars >= _minSelectableCharsPerPage)
                 {
+                    // PdfPig First (0 AI tokens on digital PDFs):
+                    // Run PdfPig deterministically unless FullAi mode is explicitly requested.
                     PageLayoutPlan? layoutPlan = null;
-                    if (mode != ExtractionMode.NativeOnly && _geminiService is { IsConfigured: true } &&
-                        (mode == ExtractionMode.FullAi || (_alwaysExtractEveryPage || !(TryExtractDrawnGridTable(page, streamWords, out var preGridText, out _) && (CountWords(preGridText) / (double)Math.Max(1, streamWords.Count)) >= 0.92))))
+                    if (mode == ExtractionMode.FullAi && _geminiService is { IsConfigured: true })
                     {
                         var fingerprint = BuildLayoutFingerprint(page, streamWords);
                         layoutPlan = await _geminiService.AnalyzePageLayoutAsync(pdfFilePath, page.Number - 1, fingerprint, cancellationToken);
@@ -261,10 +262,11 @@ public class PdfExtractionService : IPdfExtractionService
                                 ocrPages++;
                             }
 
+                            var mergedRows = MergePreservingNonEmptyPdfPigCells(pageContent.TableRows, aiResult.TableRows);
                             pageContent.ExtractionType = "AI (Gemini)";
-                            pageContent.TableRows = aiResult.TableRows;
-                            pageContent.Content = aiResult.Content;
-                            pageContent.WordCount = aiWordCount;
+                            pageContent.TableRows = mergedRows;
+                            pageContent.Content = BuildContentFromRows(mergedRows);
+                            pageContent.WordCount = CountWords(pageContent.Content);
                             pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(aiResult.Summary)
                                 ? $"Extracted via Gemini AI ({aiReason})."
                                 : $"Extracted via Gemini AI ({aiReason}): {aiResult.Summary}";
@@ -337,6 +339,50 @@ public class PdfExtractionService : IPdfExtractionService
                 mode,
                 activeModel);
         }
+    }
+
+    private static List<List<string>> MergePreservingNonEmptyPdfPigCells(
+        List<List<string>> pdfPigRows,
+        List<List<string>> geminiRows)
+    {
+        if (pdfPigRows == null || pdfPigRows.Count == 0) return geminiRows;
+        if (geminiRows == null || geminiRows.Count == 0) return pdfPigRows;
+
+        // Only merge cell-by-cell when row counts align closely to avoid shifting mismatched grids
+        var merged = geminiRows.Select(r => new List<string>(r)).ToList();
+        if (pdfPigRows.Count == merged.Count)
+        {
+            for (int r = 0; r < merged.Count; r++)
+            {
+                var pRow = pdfPigRows[r];
+                var gRow = merged[r];
+                if (pRow.Count == gRow.Count)
+                {
+                    for (int c = 0; c < gRow.Count; c++)
+                    {
+                        if (string.IsNullOrWhiteSpace(gRow[c]) && !string.IsNullOrWhiteSpace(pRow[c]))
+                        {
+                            gRow[c] = pRow[c];
+                        }
+                    }
+                }
+            }
+        }
+        return merged;
+    }
+
+    private static string BuildContentFromRows(List<List<string>> rows)
+    {
+        var sb = new StringBuilder();
+        foreach (var row in rows)
+        {
+            int lastNonEmpty = row.FindLastIndex(c => !string.IsNullOrWhiteSpace(c));
+            if (lastNonEmpty >= 0)
+            {
+                sb.AppendLine(string.Join(" | ", row.Take(lastNonEmpty + 1)));
+            }
+        }
+        return sb.ToString().Trim();
     }
 
     private static List<WordBox> BuildStreamOrderedWords(IReadOnlyList<Letter> letters, List<StrikeLine>? strikeLines = null)
@@ -934,9 +980,15 @@ public class PdfExtractionService : IPdfExtractionService
                 bool isPunctToken = curr.Text.Length <= 2 && curr.Text.All(ch => ",.;:'\"-°()[]{}".Contains(ch));
                 double allowedGap = isPunctToken ? maxSameCellGap * 1.5 : maxSameCellGap;
 
+                double prevAvgCharW = Math.Max(2.5, prev.Width / Math.Max(1, prev.Text.Replace("~~", "").Length));
+                double currAvgCharW = Math.Max(2.5, curr.Width / Math.Max(1, curr.Text.Replace("~~", "").Length));
+                double avgCharW = (prevAvgCharW + currAvgCharW) / 2.0;
+
                 if (gap >= -1.5 && gap <= allowedGap)
                 {
-                    bool noSpaceBefore = ",.;:'\"°".Contains(curr.Text) || (currentText.Length > 0 && currentText[^1] == '-');
+                    bool noSpaceBefore = ",.;:'\"°".Contains(curr.Text) ||
+                                         (currentText.Length > 0 && currentText[^1] == '-') ||
+                                         (gap < 0.35 * avgCharW && gap >= -avgCharW * 0.3);
                     if (noSpaceBefore)
                     {
                         currentText.Append(curr.Text);
@@ -1348,9 +1400,15 @@ public class PdfExtractionService : IPdfExtractionService
                 bool isPunctToken = curr.Text.Length <= 2 && curr.Text.All(ch => ",.;:'\"-°()[]{}".Contains(ch));
                 double allowedGap = isPunctToken ? maxSameCellGap * 1.5 : maxSameCellGap;
 
+                double prevAvgCharW = Math.Max(2.5, prev.Width / Math.Max(1, prev.Text.Replace("~~", "").Length));
+                double currAvgCharW = Math.Max(2.5, curr.Width / Math.Max(1, curr.Text.Replace("~~", "").Length));
+                double avgCharW = (prevAvgCharW + currAvgCharW) / 2.0;
+
                 if (gap >= -1.5 && gap <= allowedGap)
                 {
-                    bool noSpaceBefore = ",.;:'\"°".Contains(curr.Text) || (currentText.Length > 0 && currentText[^1] == '-');
+                    bool noSpaceBefore = ",.;:'\"°".Contains(curr.Text) ||
+                                         (currentText.Length > 0 && currentText[^1] == '-') ||
+                                         (gap < 0.35 * avgCharW && gap >= -avgCharW * 0.3);
                     if (noSpaceBefore)
                     {
                         currentText.Append(curr.Text);
@@ -1519,6 +1577,14 @@ public class PdfExtractionService : IPdfExtractionService
 
         compactRows = MergeNumberedContinuationRows(compactRows, rowYs);
 
+        for (int r = 0; r < compactRows.Count; r++)
+        {
+            for (int c = 0; c < compactRows[r].Count; c++)
+            {
+                compactRows[r][c] = PdfPigStrikethroughService.NormalizeCellText(compactRows[r][c]);
+            }
+        }
+
         var textBuilder = new StringBuilder();
         foreach (var row in compactRows)
         {
@@ -1636,8 +1702,8 @@ public class PdfExtractionService : IPdfExtractionService
         for (int i = lastNumIdx + 1; i < rows.Count; i++)
         {
             string joined = string.Join(" ", rows[i]).Trim();
-            bool isFooter = Regex.IsMatch(joined, @"Rev\s*\d|^\d+\s+of\s+\d+$", RegexOptions.IgnoreCase);
-            if ((lastNumY - rowYs[i]) > medianRowGap * 0.85 || isFooter)
+            bool isFooter = Regex.IsMatch(joined, @"Rev\s*\d|^\d+\s+of\s+\d+$|^Page\s+\d+\s+of\s+\d+$|^M\d[A-Z0-9-]{4,}|^Metric\s+units\b", RegexOptions.IgnoreCase);
+            if (!isFooter && (lastNumY - rowYs[i]) > medianRowGap * 0.85)
             {
                 result.Add(rows[i]);
             }

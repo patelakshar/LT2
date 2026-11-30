@@ -859,4 +859,184 @@ public class PdfExtractionTests : IDisposable
         Assert.True(itemB.IsStruck, "Strike at 75% height should be within relaxed 20%-80% band.");
         Assert.False(itemC.IsStruck, "Underline at 5% height should NOT be flagged as struck.");
     }
+
+    [Fact]
+    public void PdfPigStrikethroughService_MescAndDnsStruck_WrapsItemDescription()
+    {
+        var rows = new List<List<string>>
+        {
+            new() { "Item description", "MESC", "15", "20", "25", "Remarks" },
+            new() { "Globe Valve Flanged RF", "~~810234~~", "~~X~~", "-", "~~X~~", "" },
+            new() { "Gate Valve Bolted Bonnet", "810555", "X", "-", "X", "" }
+        };
+
+        PdfPigStrikethroughService.ApplyRowLevelConsistency(rows);
+
+        Assert.Equal("~~Globe Valve Flanged RF~~", rows[1][0]);
+        Assert.Equal("~~810234~~", rows[1][1]);
+        Assert.Equal("-", rows[1][3]);
+        Assert.Equal("Gate Valve Bolted Bonnet", rows[2][0]);
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_NormalizeCellText_FixesSplitEngineeringCodes()
+    {
+        Assert.Equal("B01N", PdfPigStrikethroughService.NormalizeCellText("B01 N"));
+        Assert.Equal("C01N", PdfPigStrikethroughService.NormalizeCellText("C01 N"));
+        Assert.Equal("B11N", PdfPigStrikethroughService.NormalizeCellText("B11 N"));
+        Assert.Equal("~~B01N~~", PdfPigStrikethroughService.NormalizeCellText("~~B01~~ ~~N~~"));
+        Assert.Equal("~~19,23~~", PdfPigStrikethroughService.NormalizeCellText("~~19 , 23~~"));
+    }
+
+    [Fact]
+    public void PdfPigGridExtractor_ZeroDropAndTrimsEmptySpacerColumns()
+    {
+        var pdfPath = Path.Combine(_tempDir, "grid_spacer_zerodrop.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // 4 rows x 3 cols (col 2 is empty spacer)
+        double[] rowYs = { 740, 710, 680, 650 };
+        double[] colXs = { 50, 180, 310, 420 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(420, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 650), new PdfPoint(x, 740), 0.5);
+
+        page.AddText("Pipe Class", 10, new PdfPoint(60, 720), font);
+        page.AddText("Rating", 10, new PdfPoint(190, 720), font);
+        page.AddText("B01 N", 10, new PdfPoint(60, 690), font);
+        page.AddText("300", 10, new PdfPoint(190, 690), font);
+        page.AddText("C01 N", 10, new PdfPoint(60, 660), font);
+        page.AddText("600", 10, new PdfPoint(190, 660), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        Assert.True(PdfPigGridExtractor.TryExtractGridTable(p, p.Letters, out _, out var rows, out _));
+
+        // Empty 3rd spacer column trimmed -> exactly 2 columns
+        Assert.All(rows, r => Assert.Equal(2, r.Count));
+        Assert.Equal("B01N", rows[1][0]);
+        Assert.Equal("C01N", rows[2][0]);
+    }
+
+    [Fact]
+    public void CsvExportService_TrimsEmptySpacerColumns_AndWritesUtf8Bom()
+    {
+        var csvService = new CsvExportService();
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "", "Item", "Code", "" },
+                    new() { "", "Valve", "B01 N", "" }
+                }
+            }
+        };
+
+        var bytes = csvService.ExportToCsv(pages, excludeStruck: false, includePageHeaders: false);
+        Assert.Equal(0xEF, bytes[0]);
+        Assert.Equal(0xBB, bytes[1]);
+        Assert.Equal(0xBF, bytes[2]);
+
+        var text = System.Text.Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        Assert.Contains("\"Item\",\"Code\"", text);
+        Assert.Contains("\"Valve\",\"B01N\"", text);
+        Assert.DoesNotContain("\"\",\"Item\"", text);
+    }
+
+    private sealed class CountingGeminiStub : IGeminiService
+    {
+        public int CallCount { get; private set; }
+        public bool IsConfigured => true;
+        public string ActiveModel => "gemini-3.8-flash";
+
+        public Task<PageLayoutPlan> AnalyzePageLayoutAsync(string pdfFilePath, int zeroBasedPageIndex, string layoutFingerprint, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            return Task.FromResult(new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>()));
+        }
+
+        public Task<GeminiExtractionResult> ExtractTableFromPageImageAsync(string pdfFilePath, int zeroBasedPageIndex, string reason, string? cleanReferenceText = null, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            return Task.FromResult(new GeminiExtractionResult(false, new(), string.Empty));
+        }
+
+        public Task<GeminiExtractionResult> RepairTableFromTextAsync(string compactPageText, string reason, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            return Task.FromResult(new GeminiExtractionResult(false, new(), string.Empty));
+        }
+    }
+
+    [Fact]
+    public async Task TokenSaverMode_DigitalPdf_UsesZeroAiTokens()
+    {
+        var pdfPath = Path.Combine(_tempDir, "digital_zero_tokens.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        double[] rowYs = { 740, 710, 680, 650 };
+        double[] colXs = { 50, 180, 310 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(310, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 650), new PdfPoint(x, 740), 0.5);
+
+        page.AddText("Pipe Class", 10, new PdfPoint(60, 720), font);
+        page.AddText("Rating", 10, new PdfPoint(190, 720), font);
+        page.AddText("B01N", 10, new PdfPoint(60, 690), font);
+        page.AddText("300", 10, new PdfPoint(190, 690), font);
+        page.AddText("C01N", 10, new PdfPoint(60, 660), font);
+        page.AddText("600", 10, new PdfPoint(190, 660), font);
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+        var gemini = new CountingGeminiStub();
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance, gemini);
+
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.TokenSaver);
+        Assert.Equal(0, gemini.CallCount);
+        Assert.Equal("Local (PdfPig)", result.ModelUsed);
+        Assert.Equal(0, result.TotalTokens);
+    }
+
+    [Fact]
+    public void CsvExportService_BuildNormalizedCsvRows_SyncsStrikethroughsFromContentAndMescDn()
+    {
+        var page = new PdfPageContent
+        {
+            PageNumber = 1,
+            Content = "Item description | MESC | 15 | 20 | 25\n" +
+                      "~~Monof Sliml SBB G10mm F marine~~ | ~~778572~~ | ~~8721~~ | - | ~~9721~~\n" +
+                      "Active Flange | 778100 | 8721 | - | 9001",
+            TableRows = new List<List<string>>
+            {
+                new() { "Item description", "MESC", "15", "20", "25" },
+                new() { "Monof Sliml SBB G10mm F marine", "~~778572~~", "~~8721~~", "-", "~~9721~~" },
+                new() { "Active Flange", "778100", "8721", "-", "9001" }
+            }
+        };
+
+        var synced = CsvExportService.BuildNormalizedCsvRows(page);
+        Assert.Equal("~~Monof Sliml SBB G10mm F marine~~", synced[1][0]);
+        Assert.Equal("~~778572~~", synced[1][1]);
+        Assert.Equal("~~8721~~", synced[1][2]);
+        Assert.Equal("-", synced[1][3]);
+        Assert.Equal("~~9721~~", synced[1][4]);
+
+        // Active row with matching token 8721 must NOT be falsely struck
+        Assert.Equal("Active Flange", synced[2][0]);
+        Assert.Equal("8721", synced[2][2]);
+
+        // Exported CSV matches synced rows
+        var csvBytes = new CsvExportService().ExportToCsv(new List<PdfPageContent> { page });
+        var csvText = System.Text.Encoding.UTF8.GetString(csvBytes, 3, csvBytes.Length - 3);
+        Assert.Contains("\"~~Monof Sliml SBB G10mm F marine~~\",\"~~778572~~\",\"~~8721~~\",\"-\",\"~~9721~~\"", csvText);
+        Assert.Contains("\"Active Flange\",\"778100\",\"8721\",\"-\",\"9001\"", csvText);
+    }
 }
