@@ -155,6 +155,7 @@ public class GeminiVisionExtractor
             }
 
             using var doc = JsonDocument.Parse(body);
+            var usage = GeminiService.ParseUsageMetadata(doc.RootElement, modelName);
             string? text = null;
             if (doc.RootElement.TryGetProperty("candidates", out var cands) && cands.GetArrayLength() > 0)
             {
@@ -169,7 +170,7 @@ public class GeminiVisionExtractor
 
             if (string.IsNullOrWhiteSpace(text))
             {
-                return new GeminiExtractionResult(false, new(), string.Empty, Error: "Empty response from Gemini Vision.");
+                return new GeminiExtractionResult(false, new(), string.Empty, Error: "Empty response from Gemini Vision.", Usage: usage);
             }
 
             var cleanJson = StripCodeFence(text);
@@ -181,7 +182,7 @@ public class GeminiVisionExtractor
 
             if (rows.Count == 0)
             {
-                return new GeminiExtractionResult(false, new(), string.Empty, Error: "Zero rows returned by Gemini Vision.");
+                return new GeminiExtractionResult(false, new(), string.Empty, Error: "Zero rows returned by Gemini Vision.", Usage: usage);
             }
 
             int maxCols = rows.Max(r => r.Count);
@@ -200,7 +201,7 @@ public class GeminiVisionExtractor
                 }
             }
 
-            return new GeminiExtractionResult(true, rows, sb.ToString().Trim(), parsed?.Summary);
+            return new GeminiExtractionResult(true, rows, sb.ToString().Trim(), parsed?.Summary, Usage: usage);
         }
 
         return new GeminiExtractionResult(false, new(), string.Empty, Error: "All Gemini Vision attempts failed.");

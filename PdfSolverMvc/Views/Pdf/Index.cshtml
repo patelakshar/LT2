@@ -101,6 +101,7 @@
                     <th>Pages</th>
                     <th>Size</th>
                     <th>Extraction</th>
+                    <th>Model &amp; Tokens</th>
                     <th>Uploaded (UTC)</th>
                     <th class="text-end">Actions</th>
                 </tr>
@@ -109,7 +110,7 @@
                 @if (!Model.Documents.Any())
                 {
                     <tr>
-                        <td colspan="6" class="text-center py-5 text-muted">
+                        <td colspan="7" class="text-center py-5 text-muted">
                             <i class="bi bi-inbox fs-2 d-block mb-2"></i>
                             No PDFs found. <a asp-action="Upload" class="fw-semibold">Upload your first PDF</a> to get started.
                         </td>
@@ -134,6 +135,16 @@
                                 {
                                     <span class="badge bg-warning text-dark">@doc.Status</span>
                                 }
+                            </td>
+                            <td>
+                                @{
+                                    var isLocal = string.IsNullOrWhiteSpace(doc.ModelUsed) || doc.ModelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase);
+                                    var modelShort = isLocal ? "Local" : doc.ModelUsed;
+                                }
+                                <span class="badge @(isLocal ? "bg-light text-secondary border" : "bg-info bg-opacity-10 text-primary border border-info border-opacity-25")"
+                                      title="Model: @(string.IsNullOrWhiteSpace(doc.ModelUsed) ? "Local (PdfPig)" : doc.ModelUsed) | In: @doc.InputTokens.ToString("N0") / Out: @doc.OutputTokens.ToString("N0") / Total: @doc.TotalTokens.ToString("N0")">
+                                    <i class="bi @(isLocal ? "bi-cpu" : "bi-robot") me-1"></i>@modelShort &bull; @doc.TotalTokens.ToString("N0") tokens
+                                </span>
                             </td>
                             <td class="small text-muted">@doc.UploadedAtUtc.ToString("yyyy-MM-dd HH:mm")</td>
                             <td class="text-end">

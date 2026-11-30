@@ -88,6 +88,23 @@ public class PdfExtractionService : IPdfExtractionService
         int vectorPages = 0;
         int ocrPages = 0;
         int emptyScannedPages = 0;
+        int aiCallsMade = 0;
+        int totalInputTokens = 0;
+        int totalOutputTokens = 0;
+        int totalThinkingTokens = 0;
+        int totalTokens = 0;
+        string? lastModelUsed = null;
+
+        void RecordUsage(GeminiTokenUsage? usage)
+        {
+            if (usage == null) return;
+            aiCallsMade++;
+            lastModelUsed = usage.ModelUsed;
+            totalInputTokens += usage.InputTokens;
+            totalOutputTokens += usage.OutputTokens;
+            totalThinkingTokens += usage.ThinkingTokens;
+            totalTokens += usage.TotalTokens;
+        }
 
         if (!string.IsNullOrWhiteSpace(imageOutputDirectory))
         {
@@ -131,6 +148,10 @@ public class PdfExtractionService : IPdfExtractionService
                     {
                         var fingerprint = BuildLayoutFingerprint(page, streamWords);
                         layoutPlan = await _geminiService.AnalyzePageLayoutAsync(pdfFilePath, page.Number - 1, fingerprint, cancellationToken);
+                        if (!layoutPlan.FromCache)
+                        {
+                            RecordUsage(layoutPlan.Usage);
+                        }
                     }
 
                     pageContent = ExtractVectorPage(page, page.Letters, streamWords, pageRotation, layoutPlan);
@@ -215,12 +236,14 @@ public class PdfExtractionService : IPdfExtractionService
                         if (mode != ExtractionMode.FullAi && pageContent.OcrConfidence.HasValue && !string.IsNullOrWhiteSpace(pageContent.Content) && pageContent.Content.Length >= 40)
                         {
                             aiResult = await _geminiService.RepairTableFromTextAsync(pageContent.Content, aiReason, cancellationToken);
+                            RecordUsage(aiResult?.Usage);
                         }
 
                         if (aiResult is not { Success: true })
                         {
                             var cleanRef = !IsTextLikelyGarbled(pageContent.Content) ? pageContent.Content : null;
                             aiResult = await _geminiService.ExtractTableFromPageImageAsync(pdfFilePath, page.Number - 1, aiReason, cleanRef, cancellationToken);
+                            RecordUsage(aiResult?.Usage);
                         }
 
                         int aiWordCount = aiResult is { Success: true } ? CountWords(aiResult.Content) : 0;
@@ -281,6 +304,9 @@ public class PdfExtractionService : IPdfExtractionService
                 : "Processed";
 
             string activeModel = _geminiService?.ActiveModel ?? "gemini-3.8-flash";
+            string modelUsed = aiCallsMade > 0 && !string.IsNullOrWhiteSpace(lastModelUsed)
+                ? lastModelUsed
+                : "Local (PdfPig)";
 
             return new PdfExtractionResult(
                 pageCount,
@@ -290,7 +316,12 @@ public class PdfExtractionService : IPdfExtractionService
                 status,
                 notes.Count > 0 ? string.Join(" | ", notes) : null,
                 mode,
-                activeModel);
+                activeModel,
+                modelUsed,
+                totalInputTokens,
+                totalOutputTokens,
+                totalThinkingTokens,
+                totalTokens);
         }
         catch (Exception ex)
         {

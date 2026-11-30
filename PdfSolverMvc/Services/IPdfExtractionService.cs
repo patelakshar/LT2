@@ -10,7 +10,12 @@ public record PdfExtractionResult(
     string Status,
     string? Notes,
     ExtractionMode Mode,
-    string? ActiveGeminiModel)
+    string? ActiveGeminiModel,
+    string ModelUsed = "Local (PdfPig)",
+    int InputTokens = 0,
+    int OutputTokens = 0,
+    int ThinkingTokens = 0,
+    int TotalTokens = 0)
 {
     public string RawExtractedText => RawText;
 }

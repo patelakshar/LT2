@@ -13,72 +13,23 @@ namespace PdfSolverMvc.Services;
 public class ExportService
 {
     private static readonly Regex StruckSpanRegex = new(@"~~(.*?)~~", RegexOptions.Compiled);
+    private readonly CsvExportService _csvExportService;
+
+    public ExportService(CsvExportService? csvExportService = null)
+    {
+        _csvExportService = csvExportService ?? new CsvExportService();
+    }
 
     /// <summary>
     /// Exports extracted PDF pages to clean RFC 4180 CSV format.
-    /// Strict table-boundary isolation: NO injected '--- Page X ---' lines into table data by default.
+    /// Delegates to CsvExportService.
     /// </summary>
     public byte[] ExportToCsv(
         List<PdfPageContent> pages,
         bool excludeStruck = false,
         bool includePageHeaders = false)
     {
-        var sb = new StringBuilder();
-        var cleanPages = pages ?? new List<PdfPageContent>();
-
-        bool isFirstPage = true;
-        foreach (var page in cleanPages)
-        {
-            if (includePageHeaders)
-            {
-                if (!isFirstPage) sb.AppendLine();
-                sb.AppendLine($"\"--- Page {page.PageNumber} ---\"");
-            }
-
-            if (page.TableRows != null && page.TableRows.Count > 0)
-            {
-                foreach (var row in page.TableRows)
-                {
-                    if (row == null || row.Count == 0) continue;
-
-                    var escapedCells = row.Select(cell =>
-                    {
-                        var text = cell ?? string.Empty;
-                        if (excludeStruck)
-                        {
-                            text = StruckSpanRegex.Replace(text, string.Empty).Trim();
-                        }
-                        // RFC 4180 escape
-                        return $"\"{text.Replace("\"", "\"\"")}\"";
-                    });
-
-                    sb.AppendLine(string.Join(",", escapedCells));
-                }
-            }
-            else if (!string.IsNullOrWhiteSpace(page.Content))
-            {
-                var lines = page.Content.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                foreach (var line in lines)
-                {
-                    var cols = line.Split(" | ", StringSplitOptions.None);
-                    var escapedCells = cols.Select(col =>
-                    {
-                        var text = col.Trim();
-                        if (excludeStruck)
-                        {
-                            text = StruckSpanRegex.Replace(text, string.Empty).Trim();
-                        }
-                        return $"\"{text.Replace("\"", "\"\"")}\"";
-                    });
-
-                    sb.AppendLine(string.Join(",", escapedCells));
-                }
-            }
-
-            isFirstPage = false;
-        }
-
-        return Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
+        return _csvExportService.ExportToCsv(pages, excludeStruck, includePageHeaders);
     }
 
     /// <summary>

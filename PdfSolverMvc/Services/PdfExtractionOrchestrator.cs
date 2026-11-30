@@ -40,6 +40,12 @@ public class PdfExtractionOrchestrator
         var pages = new List<PdfPageContent>();
         var fullTextBuilder = new StringBuilder();
         var notes = new List<string>();
+        int aiCallsMade = 0;
+        int totalInputTokens = 0;
+        int totalOutputTokens = 0;
+        int totalThinkingTokens = 0;
+        int totalTokens = 0;
+        string? lastModelUsed = null;
 
         if (!File.Exists(pdfFilePath))
         {
@@ -109,6 +115,16 @@ public class PdfExtractionOrchestrator
                         "Scanned page",
                         cancellationToken);
 
+                    if (visionRes.Usage != null)
+                    {
+                        aiCallsMade++;
+                        lastModelUsed = visionRes.Usage.ModelUsed;
+                        totalInputTokens += visionRes.Usage.InputTokens;
+                        totalOutputTokens += visionRes.Usage.OutputTokens;
+                        totalThinkingTokens += visionRes.Usage.ThinkingTokens;
+                        totalTokens += visionRes.Usage.TotalTokens;
+                    }
+
                     if (visionRes.Success && visionRes.TableRows.Count > 0)
                     {
                         pageContent = new PdfPageContent
@@ -143,6 +159,10 @@ public class PdfExtractionOrchestrator
             }
         }
 
+        string modelUsed = aiCallsMade > 0 && !string.IsNullOrWhiteSpace(lastModelUsed)
+            ? lastModelUsed
+            : "Local (PdfPig)";
+
         return new PdfExtractionResult(
             pages.Count,
             fullTextBuilder.ToString().Trim(),
@@ -151,7 +171,12 @@ public class PdfExtractionOrchestrator
             "Success",
             notes.Count > 0 ? string.Join(" ", notes) : null,
             mode,
-            _geminiVision.ActiveModel);
+            _geminiVision.ActiveModel,
+            modelUsed,
+            totalInputTokens,
+            totalOutputTokens,
+            totalThinkingTokens,
+            totalTokens);
     }
 
     /// <summary>

@@ -63,6 +63,7 @@ builder.Services.AddHttpClient<GeminiVisionExtractor>();
 builder.Services.AddScoped<IPdfExtractionService, PdfExtractionService>();
 builder.Services.AddSingleton<ExtractionProgressTracker>();
 builder.Services.AddScoped<ExcelExportService>();
+builder.Services.AddScoped<CsvExportService>();
 builder.Services.AddScoped<ExportService>();
 builder.Services.AddScoped<PdfExtractionOrchestrator>();
 
@@ -90,6 +91,23 @@ using (var scope = app.Services.CreateScope())
         ");
     }
     catch { /* Column may already exist */ }
+
+    var tokenColumns = new[]
+    {
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"ModelUsed\" TEXT NOT NULL DEFAULT 'Local (PdfPig)';",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"InputTokens\" INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"OutputTokens\" INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"ThinkingTokens\" INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"TotalTokens\" INTEGER NOT NULL DEFAULT 0;"
+    };
+    foreach (var alterSql in tokenColumns)
+    {
+        try
+        {
+            db.Database.ExecuteSqlRaw(alterSql);
+        }
+        catch { /* Column may already exist */ }
+    }
 }
 
 var configuredUploadFolder = app.Configuration["Storage:UploadFolder"] ?? "UploadedPdfs";

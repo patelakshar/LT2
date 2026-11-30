@@ -533,5 +533,104 @@ public class PdfExtractionTests : IDisposable
 
         // 7. Last row is 153
         Assert.True(tableRows[60][0] == "153" || tableRows[60][0] == "~~153~~", $"Last row must be 153: was '{tableRows[60][0]}'");
+
+        // 8. Design Temp (°C) Min and Max parent-child header concatenation
+        Assert.Contains(tableRows[0], h => h.Contains("Design Temp") && h.Contains("Min"));
+        Assert.Contains(tableRows[0], h => h.Contains("Design Temp") && h.Contains("Max"));
+
+        // 9. Verify rows 100-153 are consistently struck through on Sr. No
+        for (int sr = 100; sr <= 153; sr++)
+        {
+            var targetRow = tableRows.FirstOrDefault(r => r[0] == $"~~{sr}~~");
+            Assert.True(targetRow != null, $"Sr. No {sr} must be struck through as '~~{sr}~~'");
+        }
+
+        // 10. Verify rows 94-99 are active/unstruck
+        for (int sr = 94; sr <= 99; sr++)
+        {
+            var targetRow = tableRows.FirstOrDefault(r => r[0] == $"{sr}");
+            Assert.True(targetRow != null, $"Sr. No {sr} must be active as '{sr}'");
+        }
+
+        // 11. Verify placeholder dashes are plain '-' (never struck ~~-~~, ~~–~~, ~~—~~)
+        foreach (var r in tableRows)
+        {
+            foreach (var c in r)
+            {
+                Assert.DoesNotContain("~~-~~", c);
+                Assert.DoesNotContain("~~–~~", c);
+                Assert.DoesNotContain("~~—~~", c);
+            }
+        }
+
+        // 12. Verify normalized punctuation in notes
+        var row100 = tableRows.First(r => r[0] == "~~100~~");
+        Assert.Contains("~~19,23,48,55~~", row100);
+    }
+
+    [Fact]
+    public void NormalizeCellText_NormalizesPunctuationAndDashes()
+    {
+        // 1. Spacing around commas in number/token lists
+        Assert.Equal("~~19,23,48,55~~", PdfPigStrikethroughService.NormalizeCellText("~~19 , 23 , 48 , 55~~"));
+
+        // 2. Split markdown tags around punctuation
+        Assert.Equal("~~3.0~~", PdfPigStrikethroughService.NormalizeCellText("~~3~~.~~0~~"));
+
+        // 3. Standalone dashes stripped of strikethrough wrappers
+        Assert.Equal("-", PdfPigStrikethroughService.NormalizeCellText("~~-~~"));
+        Assert.Equal("–", PdfPigStrikethroughService.NormalizeCellText("~~–~~"));
+        Assert.Equal("—", PdfPigStrikethroughService.NormalizeCellText("~~—~~"));
+
+        // 4. Spaces before punctuation and after parentheses
+        Assert.Equal("Design Temp (°C)", PdfPigStrikethroughService.NormalizeCellText("Design Temp ( °C )"));
+    }
+
+    [Fact]
+    public void BuildWordsFromGlyphs_StandaloneDash_IsNeverStruck()
+    {
+        var glyphs = new List<PdfPigStrikethroughService.LetterBox>
+        {
+            new('-', 10.0, 15.0, 100.0, 105.0, 12.5, 102.5, 5.0, 5.0, "#000000", IsStruck: true)
+        };
+
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+        Assert.Single(words);
+        Assert.Equal("-", words[0].Text);
+        Assert.False(words[0].IsStruck, "Standalone dash must never be marked as struck word!");
+    }
+
+    [Fact]
+    public void ApplyRowLevelConsistency_DeletedRow_StrikesAlphanumericsWhileKeepingDashesPlain()
+    {
+        var rows = new List<List<string>>
+        {
+            new() { "Sr. No", "Pipe Class", "PWHT", "Remarks" },
+            new() { "108", "31056N-29", "-", "Deleted" },
+            new() { "94", "17320NX", "-", "Newly added" }
+        };
+
+        PdfPigStrikethroughService.ApplyRowLevelConsistency(rows);
+
+        // Deleted row: 108 and 31056N-29 struck, dash stays plain, Deleted stays plain
+        Assert.Equal("~~108~~", rows[1][0]);
+        Assert.Equal("~~31056N-29~~", rows[1][1]);
+        Assert.Equal("-", rows[1][2]);
+        Assert.Equal("Deleted", rows[1][3]);
+
+        // Active row: 94 and 17320NX remain unstruck
+        Assert.Equal("94", rows[2][0]);
+        Assert.Equal("17320NX", rows[2][1]);
+        Assert.Equal("-", rows[2][2]);
+    }
+
+    [Fact]
+    public void CsvExportService_FormatCellForCsv_StripsAccidentalStruckDashes()
+    {
+        var formatted = CsvExportService.FormatCellForCsv("~~-~~", excludeStruck: false);
+        Assert.Equal("\"-\"", formatted);
+
+        var formattedExclude = CsvExportService.FormatCellForCsv("~~-~~", excludeStruck: true);
+        Assert.Equal("\"-\"", formattedExclude);
     }
 }

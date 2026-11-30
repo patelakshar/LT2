@@ -55,6 +55,20 @@ public class PdfDocumentRecord
     /// </summary>
     public string? ActiveGeminiModel { get; set; }
 
+    /// <summary>
+    /// Actual model used for extraction ("gemini-3.8-flash", "gemini-3.5-flash-lite", or "Local (PdfPig)" when 0 AI calls were made).
+    /// </summary>
+    [MaxLength(100)]
+    public string ModelUsed { get; set; } = "Local (PdfPig)";
+
+    public int InputTokens { get; set; }
+
+    public int OutputTokens { get; set; }
+
+    public int ThinkingTokens { get; set; }
+
+    public int TotalTokens { get; set; }
+
     public string? CustomPrompt { get; set; }
 
     public string? AiSolution { get; set; }

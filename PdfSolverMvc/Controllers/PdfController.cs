@@ -161,7 +161,12 @@ public class PdfController : Controller
                 PageTextsJson = JsonSerializer.Serialize(extraction.Pages),
                 Notes = extraction.Notes,
                 Mode = extraction.Mode,
-                ActiveGeminiModel = extraction.ActiveGeminiModel ?? GetActiveModelName()
+                ActiveGeminiModel = extraction.ActiveGeminiModel ?? GetActiveModelName(),
+                ModelUsed = string.IsNullOrWhiteSpace(extraction.ModelUsed) ? "Local (PdfPig)" : extraction.ModelUsed,
+                InputTokens = extraction.InputTokens,
+                OutputTokens = extraction.OutputTokens,
+                ThinkingTokens = extraction.ThinkingTokens,
+                TotalTokens = extraction.TotalTokens
             };
 
             _db.PdfDocuments.Add(record);

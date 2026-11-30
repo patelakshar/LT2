@@ -1,11 +1,19 @@
 namespace PdfSolverMvc.Services;
 
+public record GeminiTokenUsage(
+    string ModelUsed,
+    int InputTokens,
+    int OutputTokens,
+    int ThinkingTokens,
+    int TotalTokens);
+
 public record GeminiExtractionResult(
     bool Success,
     List<List<string>> TableRows,
     string Content,
     string? Summary = null,
-    string? Error = null);
+    string? Error = null,
+    GeminiTokenUsage? Usage = null);
 
 public record LayoutZonePlan(
     string Name,
@@ -21,7 +29,8 @@ public record PageLayoutPlan(
     double? SplitXPct,
     List<LayoutZonePlan> Zones,
     string? Notes = null,
-    bool FromCache = false);
+    bool FromCache = false,
+    GeminiTokenUsage? Usage = null);
 
 public interface IGeminiService
 {

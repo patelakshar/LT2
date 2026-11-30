@@ -5,7 +5,8 @@
 @{
     ViewData["Title"] = $"3. PDF Content - {Model.Document.OriginalFileName}";
     var totalImages = Model.Pages.Sum(p => p.Images?.Count ?? 0);
-    var activeModel = !string.IsNullOrWhiteSpace(Model.Document.ActiveGeminiModel) ? Model.Document.ActiveGeminiModel : Model.ActiveGeminiModel;
+    var modelUsed = !string.IsNullOrWhiteSpace(Model.Document.ModelUsed) ? Model.Document.ModelUsed : "Local (PdfPig)";
+    var usedAiModel = !modelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase) || Model.Document.TotalTokens > 0;
 
     // Helper functions for crossed-out/strikethrough detection in cell text (supports inline ~~word~~)
     bool HasStrikethrough(string? text) => !string.IsNullOrEmpty(text) && text.Contains("~~");
@@ -21,7 +22,7 @@
         var replaced = Regex.Replace(text, pattern, m =>
         {
             var inner = System.Net.WebUtility.HtmlEncode(m.Groups[1].Value);
-            return $"<del class=\"struck-span text-danger fw-semibold\">{inner}</del>";
+            return $"<del class=\"struck-span\">{inner}</del>";
         });
 
         return new Microsoft.AspNetCore.Html.HtmlString(replaced);
@@ -32,18 +33,21 @@
 }
 
 <style>
-    /* In-place cross-out highlight styling */
+    /* Clean muted slate strikethrough styling on normal white/zebra cell background */
     .table td.struck-cell, .excel-table td.struck-cell {
-        background-color: #fee2e2 !important;
-        box-shadow: inset 0 0 0 9999px #fee2e2 !important;
-        color: #dc2626 !important;
-        font-weight: 500;
+        background-color: transparent !important;
+        box-shadow: none !important;
+        color: #475569 !important;
+        text-decoration: line-through;
     }
     del.struck-span {
         text-decoration: line-through !important;
-        background-color: #fee2e2;
-        padding: 1px 4px;
-        border-radius: 3px;
+        color: #475569 !important;
+        background-color: transparent !important;
+        padding: 0;
+    }
+    #raw-pane del.struck-span {
+        color: #94a3b8 !important;
     }
     .excel-table td, .excel-table th {
         border: 1px solid #dee2e6;
@@ -82,14 +86,17 @@
                     <li class="breadcrumb-item active">@Model.Document.OriginalFileName</li>
                 </ol>
             </nav>
-            <h2 class="h4 fw-bold mb-0 d-flex align-items-center gap-2">
+            <h2 class="h4 fw-bold mb-0 d-flex flex-wrap align-items-center gap-2">
                 <i class="bi bi-file-earmark-pdf-fill text-danger"></i>
                 <span>@Model.Document.OriginalFileName</span>
                 <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25 fs-6 fw-semibold">
                     @Model.Document.ExtractionMethod
                 </span>
-                <span class="badge bg-info bg-opacity-10 text-primary border border-info border-opacity-25 fs-6 fw-semibold">
-                    <i class="bi bi-robot me-1"></i>Gemini: <strong>@activeModel</strong>
+                <span class="badge @(usedAiModel ? "bg-info bg-opacity-10 text-primary border border-info border-opacity-25" : "bg-light text-secondary border") fs-6 fw-semibold d-inline-flex align-items-center gap-2">
+                    <span><i class="bi @(usedAiModel ? "bi-robot" : "bi-cpu") me-1"></i><strong>@modelUsed</strong></span>
+                    <span class="border-start ps-2 fw-normal" style="font-size: 0.78rem;">
+                        In: @Model.Document.InputTokens.ToString("N0") / Out: @Model.Document.OutputTokens.ToString("N0")@if (Model.Document.ThinkingTokens > 0) { <text> / Think: @Model.Document.ThinkingTokens.ToString("N0")</text> } / Total: @Model.Document.TotalTokens.ToString("N0")
+                    </span>
                 </span>
             </h2>
         </div>
@@ -145,7 +152,7 @@
     @if (totalCrossedOutRows > 0)
     {
         <div class="d-flex align-items-center gap-2">
-            <span class="badge border" style="background-color: #fee2e2; color: #dc2626; border-color: #fca5a5 !important; text-decoration: line-through; font-weight: 600; font-size: 0.8rem;">
+            <span class="badge border" style="background-color: #f8fafc; color: #475569; border-color: #cbd5e1 !important; text-decoration: line-through; font-weight: 600; font-size: 0.8rem;">
                 Crossed-Out (@totalCrossedOutRows rows)
             </span>
             <div class="btn-group btn-group-sm" role="group" id="gridFilterGroup">
@@ -362,7 +369,7 @@
     <!-- Extracted Text Tab -->
     <div class="tab-pane fade" id="raw-pane">
         <div class="card p-4 bg-dark text-light border-0">
-            <pre class="mb-0 text-light" style="white-space: pre-wrap; font-size: 0.84rem;">@Model.Document.RawExtractedText</pre>
+            <pre class="mb-0 text-light" style="white-space: pre-wrap; font-size: 0.84rem;">@RenderMarkup(Model.Document.RawExtractedText)</pre>
         </div>
     </div>
 

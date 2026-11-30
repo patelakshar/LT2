@@ -119,17 +119,17 @@ public sealed class GeminiService : IGeminiService
                 }
             };
 
-            var text = await PostAndGetTextAsync(payload, $"Layout p{zeroBasedPageIndex + 1}", cancellationToken);
-            if (string.IsNullOrWhiteSpace(text))
+            var apiResponse = await PostAndGetTextAsync(payload, $"Layout p{zeroBasedPageIndex + 1}", cancellationToken);
+            if (string.IsNullOrWhiteSpace(apiResponse.Text))
             {
-                return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>());
+                return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>(), Usage: apiResponse.Usage);
             }
 
-            var cleanedJson = StripCodeFence(text);
+            var cleanedJson = StripCodeFence(apiResponse.Text);
             var parsed = JsonSerializer.Deserialize<LayoutPlanJson>(cleanedJson, JsonOptions);
             if (parsed == null || string.IsNullOrWhiteSpace(parsed.PageType))
             {
-                return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>());
+                return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>(), Usage: apiResponse.Usage);
             }
 
             var zones = (parsed.Zones ?? new List<LayoutZoneJson>())
@@ -148,9 +148,10 @@ public sealed class GeminiService : IGeminiService
                 parsed.SplitXPct is >= 0.2 and <= 0.8 ? parsed.SplitXPct : null,
                 zones,
                 parsed.Notes?.Trim(),
-                FromCache: false);
+                FromCache: false,
+                Usage: apiResponse.Usage);
 
-            _layoutCache[layoutFingerprint] = plan;
+            _layoutCache[layoutFingerprint] = plan with { Usage = null };
             SaveLayoutCache();
             return plan;
         }
@@ -282,13 +283,13 @@ public sealed class GeminiService : IGeminiService
 
     private async Task<GeminiExtractionResult> SendGeminiTableRequestAsync(object payload, string tag, CancellationToken cancellationToken)
     {
-        var text = await PostAndGetTextAsync(payload, tag, cancellationToken);
-        if (string.IsNullOrWhiteSpace(text))
+        var apiResponse = await PostAndGetTextAsync(payload, tag, cancellationToken);
+        if (string.IsNullOrWhiteSpace(apiResponse.Text))
         {
-            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Empty response from Gemini.");
+            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Empty response from Gemini.", Usage: apiResponse.Usage);
         }
 
-        var cleanedJson = StripCodeFence(text);
+        var cleanedJson = StripCodeFence(apiResponse.Text);
         var parsed = JsonSerializer.Deserialize<GeminiJsonPayload>(cleanedJson, JsonOptions);
         var rows = parsed?.Rows?
             .Where(r => r != null && r.Any(c => !string.IsNullOrWhiteSpace(c)))
@@ -297,7 +298,7 @@ public sealed class GeminiService : IGeminiService
 
         if (rows.Count == 0)
         {
-            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini returned 0 rows.");
+            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini returned 0 rows.", Usage: apiResponse.Usage);
         }
 
         int maxCols = rows.Max(r => r.Count);
@@ -316,10 +317,45 @@ public sealed class GeminiService : IGeminiService
             }
         }
 
-        return new GeminiExtractionResult(true, rows, sb.ToString().Trim(), parsed?.Summary);
+        return new GeminiExtractionResult(true, rows, sb.ToString().Trim(), parsed?.Summary, Usage: apiResponse.Usage);
     }
 
-    private async Task<string?> PostAndGetTextAsync(object payload, string tag, CancellationToken cancellationToken)
+    internal static GeminiTokenUsage ParseUsageMetadata(JsonElement root, string modelName)
+    {
+        int inputTokens = 0;
+        int outputTokens = 0;
+        int thinkingTokens = 0;
+        int totalTokens = 0;
+
+        if (root.TryGetProperty("usageMetadata", out var usageEl))
+        {
+            if (usageEl.TryGetProperty("promptTokenCount", out var pEl) && pEl.TryGetInt32(out var pVal))
+            {
+                inputTokens = pVal;
+            }
+            if (usageEl.TryGetProperty("candidatesTokenCount", out var cEl) && cEl.TryGetInt32(out var cVal))
+            {
+                outputTokens = cVal;
+            }
+            if (usageEl.TryGetProperty("thoughtsTokenCount", out var tEl) && tEl.TryGetInt32(out var tVal))
+            {
+                thinkingTokens = tVal;
+            }
+            if (usageEl.TryGetProperty("totalTokenCount", out var totEl) && totEl.TryGetInt32(out var totVal))
+            {
+                totalTokens = totVal;
+            }
+        }
+
+        if (totalTokens == 0 && (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0))
+        {
+            totalTokens = inputTokens + outputTokens + thinkingTokens;
+        }
+
+        return new GeminiTokenUsage(modelName, inputTokens, outputTokens, thinkingTokens, totalTokens);
+    }
+
+    private async Task<(string? Text, GeminiTokenUsage? Usage)> PostAndGetTextAsync(object payload, string tag, CancellationToken cancellationToken)
     {
         var serializedPayload = JsonSerializer.Serialize(payload);
         var attempts = new List<(string Model, int DelayMs)>
@@ -375,10 +411,11 @@ public sealed class GeminiService : IGeminiService
                 }
             }
 
-            return text;
+            var usage = ParseUsageMetadata(doc.RootElement, modelName);
+            return (text, usage);
         }
 
-        return null;
+        return (null, null);
     }
 
     private static string StripCodeFence(string text)
