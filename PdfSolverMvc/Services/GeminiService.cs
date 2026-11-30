@@ -191,6 +191,7 @@ public sealed class GeminiService : IGeminiService
                 "Extract EVERY single row and column without dropping headers, section notes, or rightmost columns. " +
                 "Detect ALL visual, hand-drawn, and vector strikethroughs/cross-outs (any color: black, red, blue, green). " +
                 "Wrap ANY struck-through, cancelled, or superseded words/numbers in markdown strikethrough: ~~text~~. " +
+                "Never wrap standalone dashes, hyphens, or placeholder punctuation (-, --, /, .) in ~~text~~; keep placeholder dashes as plain '-'. " +
                 "Preserve blank cells as \"\" so columns stay aligned. Never invent values. " +
                 "Return ONLY valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line description\"}.";
 
@@ -247,7 +248,7 @@ public sealed class GeminiService : IGeminiService
             var trimmed = compactPageText.Length > 8000 ? compactPageText[..8000] : compactPageText;
             var prompt =
                 "Fix OCR typos and align the columns of this engineering PDF page text. " +
-                "Detect all struck-through words and wrap in ~~text~~. " +
+                "Detect all struck-through words and wrap in ~~text~~ (never wrap standalone placeholder dashes or punctuation in ~~...~~). " +
                 "Return ONLY valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line description\"}. " +
                 "Keep all numbers, pipe classes, and units exact.\n\nTEXT:\n" + trimmed;
 
@@ -293,13 +294,15 @@ public sealed class GeminiService : IGeminiService
         var parsed = JsonSerializer.Deserialize<GeminiJsonPayload>(cleanedJson, JsonOptions);
         var rows = parsed?.Rows?
             .Where(r => r != null && r.Any(c => !string.IsNullOrWhiteSpace(c)))
-            .Select(r => r.Select(c => (c ?? string.Empty).Trim()).ToList())
+            .Select(r => r.Select(c => PdfPigStrikethroughService.NormalizeCellText(c ?? string.Empty)).ToList())
             .ToList() ?? new List<List<string>>();
 
         if (rows.Count == 0)
         {
             return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini returned 0 rows.", Usage: apiResponse.Usage);
         }
+
+        PdfPigStrikethroughService.ApplyRowLevelConsistency(rows);
 
         int maxCols = rows.Max(r => r.Count);
         foreach (var r in rows)
@@ -320,7 +323,7 @@ public sealed class GeminiService : IGeminiService
         return new GeminiExtractionResult(true, rows, sb.ToString().Trim(), parsed?.Summary, Usage: apiResponse.Usage);
     }
 
-    internal static GeminiTokenUsage ParseUsageMetadata(JsonElement root, string modelName)
+    public static GeminiTokenUsage ParseUsageMetadata(JsonElement root, string modelName)
     {
         int inputTokens = 0;
         int outputTokens = 0;

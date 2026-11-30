@@ -49,7 +49,7 @@ public class PdfExtractionService : IPdfExtractionService
 
     private sealed record WordBox(double Left, double Right, double Bottom, double Top, double Height, double Width, string Text, string? ColorHex = null);
     private sealed record CellToken(double Left, double Right, double CenterX, string Text);
-    private sealed record StrikeLine(double Left, double Right, double CenterY, string ColorHex);
+    private sealed record StrikeLine(double Left, double Right, double CenterY, double Height, string ColorHex, bool IsAnnotation);
 
     private sealed class ColumnCluster
     {
@@ -71,7 +71,7 @@ public class PdfExtractionService : IPdfExtractionService
     private static List<StrikeLine> CollectAllStrikeLines(Page page)
     {
         var segs = PdfGridExtractor.CollectAllStrikeSegments(page);
-        return segs.Select(s => new StrikeLine(s.Left, s.Right, s.CenterY, s.ColorHex)).ToList();
+        return segs.Select(s => new StrikeLine(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex, s.IsAnnotation)).ToList();
     }
 
     public async Task<PdfExtractionResult> ExtractAsync(
@@ -344,7 +344,7 @@ public class PdfExtractionService : IPdfExtractionService
         if (letters.Count == 0) return new List<WordBox>();
 
         var strikeSegs = strikeLines != null
-            ? strikeLines.Select(s => new PdfGridExtractor.StrikeSegment(s.Left, s.Right, s.CenterY, 1.0, s.ColorHex)).ToList()
+            ? strikeLines.Select(s => new PdfGridExtractor.StrikeSegment(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex, s.IsAnnotation)).ToList()
             : new List<PdfGridExtractor.StrikeSegment>();
 
         var glyphs = PdfGridExtractor.CheckGlyphsStrikethrough(letters, strikeSegs);

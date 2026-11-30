@@ -9,7 +9,7 @@ namespace PdfSolverMvc.Services;
 /// </summary>
 public static class PdfGridExtractor
 {
-    public sealed record StrikeSegment(double Left, double Right, double CenterY, double Height, string ColorHex);
+    public sealed record StrikeSegment(double Left, double Right, double CenterY, double Height, string ColorHex, bool IsAnnotation = false);
 
     public sealed record LetterBox(
         char Character,
@@ -22,7 +22,8 @@ public static class PdfGridExtractor
         double Height,
         double Width,
         string ColorHex,
-        bool IsStruck);
+        bool IsStruck,
+        StrikeSegment? MatchedStrike = null);
 
     public sealed record WordBox(
         double Left,
@@ -40,10 +41,10 @@ public static class PdfGridExtractor
     public static string ColorToHex(IColor? color) =>
         PdfPigStrikethroughService.ColorToHex(color);
 
-    public static List<StrikeSegment> CollectAllStrikeSegments(Page page, List<double>? horizontalBorders = null)
+    public static List<StrikeSegment> CollectAllStrikeSegments(Page page, List<double>? horizontalBorders = null, double? tableWidth = null)
     {
-        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(page, horizontalBorders);
-        return segs.Select(s => new StrikeSegment(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex)).ToList();
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(page, horizontalBorders, tableWidth);
+        return segs.Select(s => new StrikeSegment(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex, s.IsAnnotation)).ToList();
     }
 
     public static List<LetterBox> CheckGlyphsStrikethrough(
@@ -52,16 +53,18 @@ public static class PdfGridExtractor
         List<double>? verticalColumnGrid = null,
         List<double>? horizontalRowGrid = null)
     {
-        var sSegs = strikeSegments.Select(s => new PdfPigStrikethroughService.StrikeSegment(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex)).ToList();
+        var sSegs = strikeSegments.Select(s => new PdfPigStrikethroughService.StrikeSegment(s.Left, s.Right, s.CenterY, s.Height, s.ColorHex, s.IsAnnotation)).ToList();
         var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(letters, sSegs, verticalColumnGrid, horizontalRowGrid);
         return glyphs.Select(g => new LetterBox(
-            g.Character, g.Left, g.Right, g.Bottom, g.Top, g.CenterX, g.CenterY, g.Height, g.Width, g.ColorHex, g.IsStruck)).ToList();
+            g.Character, g.Left, g.Right, g.Bottom, g.Top, g.CenterX, g.CenterY, g.Height, g.Width, g.ColorHex, g.IsStruck,
+            g.MatchedStrike != null ? new StrikeSegment(g.MatchedStrike.Left, g.MatchedStrike.Right, g.MatchedStrike.CenterY, g.MatchedStrike.Height, g.MatchedStrike.ColorHex, g.MatchedStrike.IsAnnotation) : null)).ToList();
     }
 
     public static List<WordBox> BuildWordsFromGlyphs(List<LetterBox> glyphs)
     {
         var sGlyphs = glyphs.Select(g => new PdfPigStrikethroughService.LetterBox(
-            g.Character, g.Left, g.Right, g.Bottom, g.Top, g.CenterX, g.CenterY, g.Height, g.Width, g.ColorHex, g.IsStruck)).ToList();
+            g.Character, g.Left, g.Right, g.Bottom, g.Top, g.CenterX, g.CenterY, g.Height, g.Width, g.ColorHex, g.IsStruck,
+            g.MatchedStrike != null ? new PdfPigStrikethroughService.StrikeSegment(g.MatchedStrike.Left, g.MatchedStrike.Right, g.MatchedStrike.CenterY, g.MatchedStrike.Height, g.MatchedStrike.ColorHex, g.MatchedStrike.IsAnnotation) : null)).ToList();
         var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(sGlyphs);
         return words.Select(w => new WordBox(
             w.Left, w.Right, w.Bottom, w.Top, w.Height, w.Width, w.Text, w.ColorHex, w.IsStruck)).ToList();

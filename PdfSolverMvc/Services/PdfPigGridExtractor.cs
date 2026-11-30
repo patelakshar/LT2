@@ -97,8 +97,9 @@ public static class PdfPigGridExtractor
             return false;
         }
 
-        // Collect strike segments, excluding outer table border lines
-        var strikeSegments = PdfPigStrikethroughService.CollectAllStrikeSegments(page, rowLines);
+        // Collect strike segments, excluding table borders and full-table-width gridlines
+        double detectedTableWidth = colLines[^1] - colLines[0];
+        var strikeSegments = PdfPigStrikethroughService.CollectAllStrikeSegments(page, rowLines, detectedTableWidth);
 
         // Character-level glyph strikethrough check with vertical column and horizontal row isolation
         var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(letters, strikeSegments, colLines, rowLines);
@@ -170,12 +171,13 @@ public static class PdfPigGridExtractor
                                        (wordsInPair.Any(w => (w.Left + w.Right) / 2.0 < boundaryX) &&
                                         wordsInPair.Any(w => (w.Left + w.Right) / 2.0 >= boundaryX));
 
-                // Specifically detect Design Temp (°C) or similar multi-column parent headers
+                // Specifically detect Design Temp (°C) or multi-column parent headers spanning sub-columns (e.g. Min/Max)
                 string parentCandidate = PdfPigStrikethroughService.FormatCellWords(wordsInPair);
                 if (crossesBoundary && (parentCandidate.Contains("Design", StringComparison.OrdinalIgnoreCase) ||
-                                        parentCandidate.Contains("Temp", StringComparison.OrdinalIgnoreCase)))
+                                        parentCandidate.Contains("Temp", StringComparison.OrdinalIgnoreCase) ||
+                                        parentCandidate.Contains("Pressure", StringComparison.OrdinalIgnoreCase)))
                 {
-                    // Check if lower tier contains sub-column headers (e.g. Min, Max)
+                    // Both sub-columns must have lower-tier headers (e.g., Min and Max)
                     var lowerWordsC = headerWords.Where(w => (w.Bottom + w.Top) / 2.0 < hMid &&
                                                              (w.Left + w.Right) / 2.0 >= colLines[c] &&
                                                              (w.Left + w.Right) / 2.0 < boundaryX).ToList();
@@ -186,7 +188,7 @@ public static class PdfPigGridExtractor
                     string subC = PdfPigStrikethroughService.FormatCellWords(lowerWordsC);
                     string subC1 = PdfPigStrikethroughService.FormatCellWords(lowerWordsC1);
 
-                    if (!string.IsNullOrWhiteSpace(subC) || !string.IsNullOrWhiteSpace(subC1))
+                    if (!string.IsNullOrWhiteSpace(subC) && !string.IsNullOrWhiteSpace(subC1))
                     {
                         headerCells[c] = PdfPigStrikethroughService.NormalizeCellText($"{parentCandidate} {subC}".Trim());
                         headerCells[c + 1] = PdfPigStrikethroughService.NormalizeCellText($"{parentCandidate} {subC1}".Trim());

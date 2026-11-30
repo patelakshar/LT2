@@ -294,6 +294,8 @@ public class PdfExtractionTests : IDisposable
         Assert.NotNull(result);
         Assert.Equal(ExtractionMode.NativeOnly, result.Mode);
         Assert.Equal("gemini-3.8-flash", result.ActiveGeminiModel);
+        Assert.Equal("Local (PdfPig)", result.ModelUsed);
+        Assert.Equal(0, result.TotalTokens);
         Assert.NotEmpty(result.Pages);
     }
 
@@ -632,5 +634,229 @@ public class PdfExtractionTests : IDisposable
 
         var formattedExclude = CsvExportService.FormatCellForCsv("~~-~~", excludeStruck: true);
         Assert.Equal("\"-\"", formattedExclude);
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_IsolatedSingleChar_NotFlaggedFromStrayLine()
+    {
+        var pdfPath = Path.Combine(_tempDir, "single_char_stray.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Isolated single characters on different lines with short stray vector ticks crossing them
+        page.AddText("X", 10, new PdfPoint(100, 700), font);
+        page.DrawLine(new PdfPoint(98, 703.6), new PdfPoint(108, 703.6), 0.5);
+
+        page.AddText("I", 10, new PdfPoint(100, 670), font);
+        page.DrawLine(new PdfPoint(98, 673.6), new PdfPoint(105, 673.6), 0.5);
+
+        page.AddText("1", 10, new PdfPoint(100, 640), font);
+        page.DrawLine(new PdfPoint(98, 643.6), new PdfPoint(107, 643.6), 0.5);
+
+        page.AddText("A", 10, new PdfPoint(100, 610), font);
+        page.DrawLine(new PdfPoint(98, 613.6), new PdfPoint(108, 613.6), 0.5);
+
+        page.AddText("-", 10, new PdfPoint(100, 580), font);
+        page.DrawLine(new PdfPoint(95, 583.6), new PdfPoint(110, 583.6), 0.5);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, segs);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+
+        Assert.All(words, w =>
+        {
+            Assert.False(w.IsStruck, $"Isolated token '{w.Text}' must NOT be flagged as struck.");
+            Assert.DoesNotContain("~~", w.Text);
+        });
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_TableBordersWithin2_5Pt_Excluded()
+    {
+        var pdfPath = Path.Combine(_tempDir, "table_border_filter.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Draw a 4-row, 3-column grid (X: 50..350, Y: 620..740)
+        double[] rowYs = { 740, 710, 680, 650, 620 };
+        double[] colXs = { 50, 150, 250, 350 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(350, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 620), new PdfPoint(x, 740), 0.5);
+
+        // Short 25pt cell border fragment at Y = 681.5 (within +-2.5pt of row divider 680)
+        page.DrawLine(new PdfPoint(55, 681.5), new PdfPoint(80, 681.5), 0.5);
+
+        // Real strike line in the middle of row 2 (Y = 665, between 650 and 680)
+        page.AddText("OLDVAL", 10, new PdfPoint(60, 661), font);
+        page.DrawLine(new PdfPoint(58, 664.6), new PdfPoint(105, 664.6), 0.5);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p, rowYs.ToList(), 300.0);
+
+        Assert.DoesNotContain(segs, s => Math.Abs(s.CenterY - 681.5) <= 0.1);
+        Assert.DoesNotContain(segs, s => Math.Abs(s.CenterY - 710.0) <= 0.1);
+        Assert.Contains(segs, s => Math.Abs(s.CenterY - 664.6) <= 0.1);
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_MidBandAndWidth75Percent_Enforced()
+    {
+        var pdfPath = Path.Combine(_tempDir, "midband_width_check.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // 1. "VALVE" with a line near the bottom (outside 20%-80% relaxed band) -> must NOT be struck
+        page.AddText("VALVE", 12, new PdfPoint(50, 700), font);
+        page.DrawLine(new PdfPoint(48, 700.5), new PdfPoint(95, 700.5), 0.5);
+
+        // 2. "GATE" with a mid-band line covering < 75% of its width -> must NOT be struck
+        page.AddText("GATE", 12, new PdfPoint(50, 670), font);
+        page.DrawLine(new PdfPoint(50, 674.5), new PdfPoint(65, 674.5), 0.5);
+
+        // 3. "PUMP" with a mid-band line covering 100% of its width -> MUST be struck
+        page.AddText("PUMP", 12, new PdfPoint(50, 640), font);
+        page.DrawLine(new PdfPoint(48, 644.5), new PdfPoint(90, 644.5), 0.5);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, segs);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+
+        var valve = words.Single(w => w.Text.Contains("VALVE"));
+        var gate = words.Single(w => w.Text.Contains("GATE"));
+        var pump = words.Single(w => w.Text.Contains("PUMP"));
+
+        Assert.False(valve.IsStruck);
+        Assert.DoesNotContain("~~", valve.Text);
+        Assert.False(gate.IsStruck);
+        Assert.DoesNotContain("~~", gate.Text);
+        Assert.True(pump.IsStruck);
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_SingleCharWithContinuousLineOrAnnotation_Allowed()
+    {
+        var pdfPath = Path.Combine(_tempDir, "single_char_allowed.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Single char "A" on the same baseline as "DELETED", crossed by ONE continuous line
+        page.AddText("A", 10, new PdfPoint(50, 700), font);
+        page.AddText("DELETED", 10, new PdfPoint(80, 700), font);
+        page.DrawLine(new PdfPoint(48, 703.6), new PdfPoint(135, 703.6), 0.5);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, segs);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+
+        var singleA = words.Single(w => w.Text == "A");
+        var deletedWord = words.Single(w => w.Text == "DELETED");
+        Assert.True(singleA.IsStruck, "Single char 'A' crossed by continuous line crossing adjacent 'DELETED' should be struck.");
+        Assert.True(deletedWord.IsStruck);
+
+        // Explicit /StrikeOut annotation covering isolated single char 'X'
+        var annotSeg = new PdfPigStrikethroughService.StrikeSegment(200, 210, 600, 1.0, "#FF0000", IsAnnotation: true);
+        var annotGlyphs = new List<PdfPigStrikethroughService.LetterBox>
+        {
+            new('X', 201, 208, 595, 605, 204.5, 600, 10, 7, "#000000", IsStruck: true, MatchedStrike: annotSeg)
+        };
+        var annotWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(annotGlyphs);
+        Assert.Single(annotWords);
+        Assert.True(annotWords[0].IsStruck);
+    }
+
+    [Fact]
+    public void GeminiService_ParseUsageMetadata_ExtractsAllTokenFields()
+    {
+        const string json = """
+        {
+          "candidates": [{ "content": { "parts": [{ "text": "{}" }] } }],
+          "usageMetadata": {
+            "promptTokenCount": 1050,
+            "candidatesTokenCount": 320,
+            "thoughtsTokenCount": 50,
+            "totalTokenCount": 1420
+          }
+        }
+        """;
+
+        using var doc = System.Text.Json.JsonDocument.Parse(json);
+        var usage = GeminiService.ParseUsageMetadata(doc.RootElement, "gemini-3.8-flash");
+
+        Assert.Equal("gemini-3.8-flash", usage.ModelUsed);
+        Assert.Equal(1050, usage.InputTokens);
+        Assert.Equal(320, usage.OutputTokens);
+        Assert.Equal(50, usage.ThinkingTokens);
+        Assert.Equal(1420, usage.TotalTokens);
+    }
+
+    [Fact]
+    public void NormalizeCellText_StripsAllNonAlphanumericStruckSpans()
+    {
+        Assert.Equal("-", PdfPigStrikethroughService.NormalizeCellText("~~-~~"));
+        Assert.Equal("--", PdfPigStrikethroughService.NormalizeCellText("~~--~~"));
+        Assert.Equal("–", PdfPigStrikethroughService.NormalizeCellText("~~–~~"));
+        Assert.Equal("—", PdfPigStrikethroughService.NormalizeCellText("~~—~~"));
+        Assert.Equal("/", PdfPigStrikethroughService.NormalizeCellText("~~/~~"));
+        Assert.Equal(".", PdfPigStrikethroughService.NormalizeCellText("~~.~~"));
+        Assert.Equal("-", PdfPigStrikethroughService.NormalizeCellText("~~ - ~~"));
+        Assert.Equal("A - B", PdfPigStrikethroughService.NormalizeCellText("A ~~-~~ B"));
+        Assert.Equal("~~A-100~~", PdfPigStrikethroughService.NormalizeCellText("~~A-100~~"));
+        Assert.Equal("~~19,23,48,55~~", PdfPigStrikethroughService.NormalizeCellText("~~19 , 23 , 48 , 55~~"));
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_VerticalBand20To80_AllowsStrikesInBand()
+    {
+        var pdfPath = Path.Combine(_tempDir, "relaxed_band_check.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        // Word with strike at 25% height (inside 20%-80% band) -> MUST be struck
+        page.AddText("ITEMA", 12, new PdfPoint(50, 700), font);
+        page.DrawLine(new PdfPoint(48, 702.2), new PdfPoint(95, 702.2), 0.5); // ~25% height
+
+        // Word with strike at 75% height (inside 20%-80% band) -> MUST be struck
+        page.AddText("ITEMB", 12, new PdfPoint(50, 650), font);
+        page.DrawLine(new PdfPoint(48, 656.3), new PdfPoint(95, 656.3), 0.5); // ~75% height
+
+        // Word with line at 5% height (below 20% band, underline) -> must NOT be struck
+        page.AddText("ITEMC", 12, new PdfPoint(50, 600), font);
+        page.DrawLine(new PdfPoint(48, 600.4), new PdfPoint(95, 600.4), 0.5); // ~5% height
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, segs);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+
+        var itemA = words.Single(w => w.Text.Contains("ITEMA"));
+        var itemB = words.Single(w => w.Text.Contains("ITEMB"));
+        var itemC = words.Single(w => w.Text.Contains("ITEMC"));
+
+        Assert.True(itemA.IsStruck, "Strike at 25% height should be within relaxed 20%-80% band.");
+        Assert.True(itemB.IsStruck, "Strike at 75% height should be within relaxed 20%-80% band.");
+        Assert.False(itemC.IsStruck, "Underline at 5% height should NOT be flagged as struck.");
     }
 }
