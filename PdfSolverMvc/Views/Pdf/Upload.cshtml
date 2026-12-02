@@ -1,6 +1,9 @@
+@inject Microsoft.Extensions.Configuration.IConfiguration Configuration
+@inject PdfSolverMvc.Services.IGeminiService GeminiService
 @model PdfUploadViewModel
 @{
     ViewData["Title"] = "1. PDF Upload";
+    var modelChainText = string.Join(" → ", GeminiService.ModelChain);
 }
 
 <div class="row justify-content-center">
@@ -8,10 +11,10 @@
         <div class="card border-0 overflow-hidden mb-4" style="background: linear-gradient(120deg, #0a192f 0%, #00549a 100%); color: #fff;">
             <div class="card-body p-4 d-flex flex-wrap justify-content-between align-items-center gap-3">
                 <div>
-                    <span class="badge bg-warning text-dark fw-semibold mb-2">ENGINEERING DOCUMENT PIPELINE</span>
-                    <h1 class="h3 fw-bold mb-1">Upload Complex Technical PDFs</h1>
+                    <span class="badge bg-warning text-dark fw-semibold mb-2">PDF EXTRACTION WORKSPACE</span>
+                    <h1 class="h3 fw-bold mb-1">Upload Technical PDFs</h1>
                     <p class="mb-0 text-white-50 small">
-                        Extracts API 610 datasheets, sparse PMS matrices, multi-column specs, embedded logos/images, and scanned pages locally.
+                        Extracts tables, datasheets, crossed-out revisions, embedded images, and scanned pages.
                     </p>
                 </div>
                 <div class="d-flex flex-wrap gap-2">
@@ -102,7 +105,16 @@
             <form asp-action="Upload" method="post" enctype="multipart/form-data" id="uploadForm">
                 @Html.AntiForgeryToken()
                 <input type="hidden" name="jobId" id="jobIdInput" />
-                <div asp-validation-summary="ModelOnly" class="text-danger mb-3"></div>
+                @if (!ViewData.ModelState.IsValid && ViewData.ModelState.TryGetValue(string.Empty, out var modelErrors) && modelErrors.Errors.Count > 0)
+                {
+                    <div class="alert alert-danger d-flex align-items-start gap-2 mb-3" role="alert">
+                        <i class="bi bi-exclamation-octagon-fill fs-5 mt-1"></i>
+                        <div>
+                            <div class="fw-bold">Extraction Error</div>
+                            <div asp-validation-summary="ModelOnly" class="mb-0 small"></div>
+                        </div>
+                    </div>
+                }
 
                 <!-- Compact Single-Row Extraction Mode & AI Engine Toolbar -->
                 <div class="extraction-mode-toolbar d-flex justify-content-between align-items-center flex-wrap gap-2">
@@ -112,18 +124,18 @@
                             Extraction Mode:
                         </label>
                         <select asp-for="ExtractionMode" class="form-select mode-select-compact" id="modeSelect" aria-label="Extraction Mode">
-                            <option value="1">1) 100% Native: PdfPig + Tesseract (0 AI tokens)</option>
-                            <option value="2" selected>2) Token Saver (default): Native first, AI on issue</option>
-                            <option value="3">3) 10/10 Full AI: Runs Gemini on every page</option>
+                            <option value="1">1) Local Only (PdfPig + OCR)</option>
+                            <option value="2">2) Local + AI (Gemini on issues)</option>
+                            <option value="3">3) AI Only (Gemini only; error if AI fails)</option>
                         </select>
                     </div>
 
-                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" title="Primary model with automatic fallback to gemini-3.5-flash">
+                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" title="Model order: @modelChainText">
                         <span class="status-pulse-dot" aria-hidden="true"></span>
                         <span class="text-secondary fw-semibold" style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.3px;">Engine:</span>
                         <strong class="text-dark font-monospace" style="font-size: 12px; color: #0f172a;">@Model.ActiveGeminiModel</strong>
                         <span class="text-muted border-start ps-2" style="font-size: 11px; color: #64748b;">
-                            (fallback: gemini-3.5-flash)
+                            (3.8 &rarr; 3.5 &rarr; 3)
                         </span>
                     </div>
                 </div>
@@ -278,9 +290,18 @@
                         if (data.isComplete) {
                             clearInterval(pollInterval);
                             clearInterval(timerInterval);
-                            document.getElementById('progressBar').style.width = '100%';
-                            document.getElementById('progressBar').innerText = '100%';
-                            document.getElementById('progressPageLabel').innerText = 'Extraction complete! Loading results...';
+                            const bar = document.getElementById('progressBar');
+                            if (data.errorMessage) {
+                                bar.classList.remove('bg-primary', 'progress-bar-animated');
+                                bar.classList.add('bg-danger');
+                                bar.style.width = '100%';
+                                bar.innerText = 'Error';
+                                document.getElementById('progressPageLabel').innerText = data.errorMessage;
+                            } else {
+                                bar.style.width = '100%';
+                                bar.innerText = '100%';
+                                document.getElementById('progressPageLabel').innerText = 'Extraction complete! Loading results...';
+                            }
                         }
                     })
                     .catch(() => {});

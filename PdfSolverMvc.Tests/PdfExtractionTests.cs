@@ -1,9 +1,11 @@
+using System.Net;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
 using PdfSolverMvc.Models;
 using PdfSolverMvc.Services;
+using SkiaSharp;
 using UglyToad.PdfPig.Content;
 using UglyToad.PdfPig.Core;
 using UglyToad.PdfPig.Fonts.Standard14Fonts;
@@ -1038,5 +1040,373 @@ public class PdfExtractionTests : IDisposable
         var csvText = System.Text.Encoding.UTF8.GetString(csvBytes, 3, csvBytes.Length - 3);
         Assert.Contains("\"~~Monof Sliml SBB G10mm F marine~~\",\"~~778572~~\",\"~~8721~~\",\"-\",\"~~9721~~\"", csvText);
         Assert.Contains("\"Active Flange\",\"778100\",\"8721\",\"-\",\"9001\"", csvText);
+    }
+
+    [Fact]
+    public void PdfPigGridExtractor_FullRowCrossoutLine_NotDiscardedAsBorder_AndStrikesRow()
+    {
+        var pdfPath = Path.Combine(_tempDir, "full_row_crossout.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        double[] rowYs = { 740, 710, 680, 650 };
+        double[] colXs = { 50, 180, 310, 440 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(440, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 650), new PdfPoint(x, 740), 0.5);
+
+        page.AddText("Pipe Class", 10, new PdfPoint(60, 720), font);
+        page.AddText("Rating", 10, new PdfPoint(190, 720), font);
+        page.AddText("Service", 10, new PdfPoint(320, 720), font);
+
+        page.AddText("B01N", 10, new PdfPoint(60, 690), font);
+        page.AddText("300", 10, new PdfPoint(190, 690), font);
+        page.AddText("DELETED", 10, new PdfPoint(320, 690), font);
+        // Continuous horizontal crossout spanning ~98% of table width right across row 1 text mid-band
+        page.DrawLine(new PdfPoint(52, 693.6), new PdfPoint(438, 693.6), 0.8);
+
+        page.AddText("C01N", 10, new PdfPoint(60, 660), font);
+        page.AddText("600", 10, new PdfPoint(190, 660), font);
+        page.AddText("STEAM", 10, new PdfPoint(320, 660), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        Assert.True(PdfPigGridExtractor.TryExtractGridTable(p, p.Letters, out _, out var rows, out _));
+
+        Assert.Equal(3, rows.Count);
+        Assert.Equal("~~B01N~~", rows[1][0]);
+        Assert.Equal("~~300~~", rows[1][1]);
+        Assert.Equal("~~DELETED~~", rows[1][2]);
+        Assert.Equal("C01N", rows[2][0]);
+        Assert.Equal("STEAM", rows[2][2]);
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_DiagonalCrossout_StrikesCrossedWordWithoutFalsePositives()
+    {
+        var pdfPath = Path.Combine(_tempDir, "diagonal_crossout.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        page.AddText("CANCELLED", 12, new PdfPoint(50, 700), font);
+        // Diagonal redline slash from bottom-left to top-right crossing CANCELLED mid-band
+        page.DrawLine(new PdfPoint(48, 702.0), new PdfPoint(125, 707.0), 0.8);
+
+        page.AddText("ACTIVE", 12, new PdfPoint(50, 660), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        var segs = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, segs);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+
+        Assert.True(words.Single(w => w.Text == "CANCELLED").IsStruck);
+        Assert.False(words.Single(w => w.Text == "ACTIVE").IsStruck);
+    }
+
+    [Fact]
+    public void PdfPigGridExtractor_SingleCharCellAndCloseNumericCols_RemainAccurate()
+    {
+        var pdfPath = Path.Combine(_tempDir, "single_char_and_close_nums.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        double[] rowYs = { 740, 710, 680, 650 };
+        double[] colXs = { 50, 120, 160, 230 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(230, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 650), new PdfPoint(x, 740), 0.5);
+
+        page.AddText("Rating", 10, new PdfPoint(60, 720), font);
+        page.AddText("DN", 10, new PdfPoint(125, 720), font);
+        page.AddText("Mark", 10, new PdfPoint(170, 720), font);
+
+        // Close numbers across column divider x=120 ("300" near 119, "15" at 122)
+        page.AddText("300", 10, new PdfPoint(100, 690), font);
+        page.AddText("15", 10, new PdfPoint(122, 690), font);
+        page.AddText("X", 10, new PdfPoint(190, 690), font);
+        // Cell-local strike over single-char "X" inside column [160, 230]
+        page.DrawLine(new PdfPoint(180, 693.6), new PdfPoint(210, 693.6), 0.6);
+
+        page.AddText("600", 10, new PdfPoint(100, 660), font);
+        page.AddText("20", 10, new PdfPoint(122, 660), font);
+        page.AddText("A", 10, new PdfPoint(190, 660), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(pdfPath);
+        var p = doc.GetPage(1);
+        Assert.True(PdfPigGridExtractor.TryExtractGridTable(p, p.Letters, out _, out var rows, out _));
+
+        Assert.Equal("300", rows[1][0]);
+        Assert.Equal("15", rows[1][1]);
+        Assert.Equal("~~X~~", rows[1][2]);
+        Assert.Equal("A", rows[2][2]);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_OutsideNotesAndBorderedTable_PreservesAllWords()
+    {
+        var pdfPath = Path.Combine(_tempDir, "table_plus_notes.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+
+        double[] rowYs = { 740, 710, 680, 650 };
+        double[] colXs = { 50, 200, 350 };
+        foreach (var y in rowYs) page.DrawLine(new PdfPoint(50, y), new PdfPoint(350, y), 0.5);
+        foreach (var x in colXs) page.DrawLine(new PdfPoint(x, 650), new PdfPoint(x, 740), 0.5);
+
+        page.AddText("Item", 10, new PdfPoint(60, 720), font);
+        page.AddText("Class", 10, new PdfPoint(210, 720), font);
+        page.AddText("Valve", 10, new PdfPoint(60, 690), font);
+        page.AddText("300", 10, new PdfPoint(210, 690), font);
+        page.AddText("Flange", 10, new PdfPoint(60, 660), font);
+        page.AddText("600", 10, new PdfPoint(210, 660), font);
+
+        // Engineering notes block outside the bordered grid
+        page.AddText("General Note: Hydrotest pressure 1.5x design pressure.", 10, new PdfPoint(50, 590), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+        var service = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance);
+
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+        Assert.Contains("Valve", result.RawExtractedText);
+        Assert.Contains("Flange", result.RawExtractedText);
+        Assert.Contains("Hydrotest", result.RawExtractedText);
+        Assert.Contains("design", result.RawExtractedText);
+    }
+
+    private sealed class TestWebEnv : IWebHostEnvironment
+    {
+        public string ApplicationName { get; set; } = "PdfSolverMvc";
+        public IFileProvider WebRootFileProvider { get; set; } = new NullFileProvider();
+        public string WebRootPath { get; set; } = string.Empty;
+        public string EnvironmentName { get; set; } = "Development";
+        public string ContentRootPath { get; set; } = string.Empty;
+        public IFileProvider ContentRootFileProvider { get; set; } = new NullFileProvider();
+    }
+
+    private sealed class ConfigurableGeminiStub : IGeminiService
+    {
+        private readonly Func<string?, GeminiExtractionResult> _handler;
+        public string? LastReferenceText { get; private set; }
+        public int CallCount { get; private set; }
+        public bool IsConfigured { get; init; } = true;
+        public string ActiveModel => "gemini-3.8-flash";
+
+        public ConfigurableGeminiStub(Func<string?, GeminiExtractionResult> handler) => _handler = handler;
+
+        public Task<PageLayoutPlan> AnalyzePageLayoutAsync(string pdfFilePath, int zeroBasedPageIndex, string layoutFingerprint, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>()));
+
+        public Task<GeminiExtractionResult> ExtractTableFromPageImageAsync(string pdfFilePath, int zeroBasedPageIndex, string reason, string? cleanReferenceText = null, CancellationToken cancellationToken = default)
+        {
+            CallCount++;
+            LastReferenceText = cleanReferenceText;
+            return Task.FromResult(_handler(cleanReferenceText));
+        }
+
+        public Task<GeminiExtractionResult> RepairTableFromTextAsync(string compactPageText, string reason, CancellationToken cancellationToken = default) =>
+            Task.FromResult(new GeminiExtractionResult(false, new(), string.Empty));
+    }
+
+    [Fact]
+    public async Task FullAiMode_MissingOrFailingGemini_ReturnsErrorWithoutLocalFallback()
+    {
+        var pdfPath = Path.Combine(_tempDir, "full_ai_error.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(PageSize.A4);
+        page.AddText("Pipe Class Rating Material Spec Sheet", 10, new PdfPoint(50, 740), font);
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var ocr = new StubOcrService(_ => new OcrResult(false, string.Empty));
+
+        // 1. No Gemini key configured -> hard error, no local fallback
+        var noKeyService = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance, geminiService: null);
+        var noKeyRes = await noKeyService.ExtractAsync(pdfPath, ExtractionMode.FullAi);
+        Assert.Equal("Error", noKeyRes.Status);
+        Assert.Empty(noKeyRes.Pages);
+        Assert.Contains("No valid Gemini API key", noKeyRes.Notes);
+
+        // 2. Gemini API fails -> hard error, no local fallback
+        var failingGemini = new ConfigurableGeminiStub(_ => new GeminiExtractionResult(false, new(), string.Empty, Error: "HTTP 429 Quota exceeded"));
+        var failService = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance, failingGemini);
+        var failRes = await failService.ExtractAsync(pdfPath, ExtractionMode.FullAi);
+        Assert.Equal("Error", failRes.Status);
+        Assert.Empty(failRes.Pages);
+        Assert.Contains("HTTP 429 Quota exceeded", failRes.Notes);
+
+        // 3. Gemini succeeds -> passes digital reference text and returns AI output
+        var okGemini = new ConfigurableGeminiStub(_ => new GeminiExtractionResult(
+            true,
+            new List<List<string>> { new() { "Pipe Class", "Rating" }, new() { "B01N", "300" } },
+            "Pipe Class | Rating\nB01N | 300",
+            "Extracted table",
+            Usage: new GeminiTokenUsage("gemini-3.8-flash", 100, 50, 0, 150)));
+        var okService = new PdfExtractionService(ocr, BuildConfig(), NullLogger<PdfExtractionService>.Instance, okGemini);
+        var okRes = await okService.ExtractAsync(pdfPath, ExtractionMode.FullAi);
+        Assert.Equal("Processed", okRes.Status);
+        Assert.NotNull(okGemini.LastReferenceText);
+        Assert.Contains("Material", okGemini.LastReferenceText);
+        Assert.Equal("AI (Gemini)", okRes.Pages[0].ExtractionType);
+        Assert.Equal(150, okRes.TotalTokens);
+    }
+
+    private sealed class SequenceHttpHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, HttpResponseMessage> _responder;
+        public List<string?> SeenApiKeys { get; } = new();
+        public List<string> SeenUrls { get; } = new();
+
+        public SequenceHttpHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) => _responder = responder;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var key = request.Headers.TryGetValues("x-goog-api-key", out var vals) ? vals.FirstOrDefault() : null;
+            SeenApiKeys.Add(key);
+            SeenUrls.Add(request.RequestUri?.ToString() ?? string.Empty);
+            return Task.FromResult(_responder(request));
+        }
+    }
+
+    [Fact]
+    public async Task GeminiService_MultiKeyRotation_PlaceholderRejected_AndThinkingPartSkipped()
+    {
+        var config = BuildConfig(new Dictionary<string, string?>
+        {
+            ["Gemini:ApiKey"] = "YOUR_GEMINI_API_KEY_HERE",
+            ["Gemini:ApiKeys:0"] = "key-account-1",
+            ["Gemini:ApiKeys:1"] = "key-account-2",
+            ["Gemini:ApiKeys:2"] = "key-account-3"
+        });
+
+        var keys = GeminiService.LoadApiKeys(config, _tempDir);
+        Assert.Equal(new[] { "key-account-1", "key-account-2", "key-account-3" }, keys);
+        Assert.True(GeminiService.IsPlaceholderKey("YOUR_GEMINI_API_KEY_HERE"));
+
+        var handler = new SequenceHttpHandler(req =>
+        {
+            var key = req.Headers.GetValues("x-goog-api-key").First();
+            if (key == "key-account-1")
+            {
+                return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                {
+                    Content = new StringContent("{\"error\":\"rate limit\"}")
+                };
+            }
+
+            const string okJson = """
+            {
+              "candidates": [{
+                "finishReason": "STOP",
+                "content": {
+                  "parts": [
+                    { "thought": true, "text": "thinking scratchpad not json" },
+                    { "text": "{\"rows\":[[\"Tag\",\"Status\"],[\"P-101\",\"~~DELETED~~\"]],\"summary\":\"ok\"}" }
+                  ]
+                }
+              }],
+              "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 25, "totalTokenCount": 75 }
+            }
+            """;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(okJson)
+            };
+        });
+
+        var env = new TestWebEnv { ContentRootPath = _tempDir };
+        var gemini = new GeminiService(new HttpClient(handler), config, env, NullLogger<GeminiService>.Instance);
+
+        Assert.True(gemini.IsConfigured);
+        Assert.Equal(3, gemini.ConfiguredKeyCount);
+
+        var result = await gemini.RepairTableFromTextAsync("Tag | Status\nP-101 | DELETED", "test");
+        Assert.True(result.Success, result.Error);
+        Assert.Equal(new[] { "key-account-1", "key-account-2" }, handler.SeenApiKeys);
+        Assert.Equal("~~DELETED~~", result.TableRows[1][1]);
+    }
+
+    [Fact]
+    public void OcrService_ReconstructTsvWithStrikethrough_DetectsVisualStrikeAndColumns()
+    {
+        using var bmp = new SKBitmap(260, 60);
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.White);
+            using var paint = new SKPaint { Color = SKColors.Black, StrokeWidth = 2f, IsAntialias = false };
+            // Word 1 box (x: 10..80, y: 15..35) with continuous horizontal strike line through y=25
+            canvas.DrawLine(8, 25, 82, 25, paint);
+        }
+
+        const string tsv =
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" +
+            "5\t1\t1\t1\t1\t1\t10\t15\t70\t20\t95\tOLDVAL\n" +
+            "5\t1\t1\t1\t1\t2\t140\t15\t65\t20\t96\tACTIVE\n";
+
+        var reconstructed = OcrService.ReconstructTsvWithStrikethrough(tsv, bmp);
+        Assert.Equal("~~OLDVAL~~\tACTIVE", reconstructed);
+    }
+
+    [Fact]
+    public async Task GeminiService_ModelFallbackOrder_Tries38Then35Then3AcrossAllKeys()
+    {
+        var config = BuildConfig(new Dictionary<string, string?>
+        {
+            ["Gemini:ApiKeys:0"] = "k1",
+            ["Gemini:ApiKeys:1"] = "k2",
+            ["Gemini:Model"] = "gemini-3.8-flash",
+            ["Gemini:FallbackModel"] = "gemini-3.5-flash",
+            ["Gemini:FallbackModels:0"] = "gemini-3.5-flash",
+            ["Gemini:FallbackModels:1"] = "gemini-3-flash-preview"
+        });
+
+        var handler = new SequenceHttpHandler(req =>
+        {
+            var uri = req.RequestUri!.ToString();
+            if (!uri.Contains("gemini-3-flash-preview"))
+            {
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                {
+                    Content = new StringContent("{\"error\":\"overloaded\"}")
+                };
+            }
+
+            const string okJson = """
+            {
+              "candidates": [{
+                "finishReason": "STOP",
+                "content": { "parts": [{ "text": "{\"rows\":[[\"Tag\",\"Val\"],[\"A1\",\"100\"]],\"summary\":\"ok\"}" }] }
+              }],
+              "usageMetadata": { "promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15 }
+            }
+            """;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(okJson) };
+        });
+
+        var env = new TestWebEnv { ContentRootPath = _tempDir };
+        var gemini = new GeminiService(new HttpClient(handler), config, env, NullLogger<GeminiService>.Instance);
+
+        Assert.Equal(new[] { "gemini-3.8-flash", "gemini-3.5-flash", "gemini-3-flash-preview" }, gemini.ModelChain);
+
+        var res = await gemini.RepairTableFromTextAsync("Tag | Val\nA1 | 100", "test");
+        Assert.True(res.Success, res.Error);
+        Assert.Equal("gemini-3-flash-preview", res.Usage?.ModelUsed);
+        Assert.Equal(5, handler.SeenUrls.Count);
+        Assert.Contains("gemini-3.8-flash", handler.SeenUrls[0]);
+        Assert.Contains("gemini-3.8-flash", handler.SeenUrls[1]);
+        Assert.Contains("gemini-3.5-flash", handler.SeenUrls[2]);
+        Assert.Contains("gemini-3.5-flash", handler.SeenUrls[3]);
+        Assert.Contains("gemini-3-flash-preview", handler.SeenUrls[4]);
+        Assert.Equal(new[] { "k1", "k2", "k1", "k2", "k1" }, handler.SeenApiKeys);
     }
 }

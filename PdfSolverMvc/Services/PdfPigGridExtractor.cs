@@ -5,15 +5,7 @@ using UglyToad.PdfPig.Core;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Advanced PDF Grid Table Extractor for UglyToad.PdfPig.
-/// Features:
-/// - Exact table grid detection and character isolation (zero row/column bleed).
-/// - Multi-row merged header concatenation (e.g., 'Design Temp (°C) Min' and 'Design Temp (°C) Max').
-/// - Zero-drop orphan word snapping (100% word retention inside table bounds).
-/// - Running header/footer isolation and empty spacer column removal.
-/// - Row-level consistency enforcement on deleted rows.
-/// </summary>
+// Extracts bordered PDF tables using detected row and column lines.
 public static class PdfPigGridExtractor
 {
     public sealed record VerticalLineSegment(double X, double YBottom, double YTop);
@@ -22,11 +14,6 @@ public static class PdfPigGridExtractor
         @"^(?:DEP\b.*\b|Page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|M\d[A-Z0-9-]{4,}.*|Metric\s+units\b.*)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
-    /// <summary>
-    /// Primary grid table extractor. Strictly isolates table boundaries (zero fake footer/header data rows),
-    /// resolves multi-row column headers (e.g. "Design Temp (°C) Min" and "Design Temp (°C) Max"),
-    /// and applies row-level strikethrough consistency.
-    /// </summary>
     public static bool TryExtractGridTable(
         Page page,
         IReadOnlyList<Letter> letters,
@@ -38,66 +25,12 @@ public static class PdfPigGridExtractor
         tableRows = new List<List<string>>();
         diagnostics = null;
 
-        var paths = PdfPigStrikethroughService.GetPagePaths(page);
-        if (letters.Count == 0 || paths == null || paths.Count == 0)
+        if (letters.Count == 0)
         {
             return false;
         }
 
-        var hYs = new List<double>();
-        var vXs = new List<double>();
-        var vertSegments = new List<VerticalLineSegment>();
-
-        double pageWidth = page.Width > 0 ? page.Width : 600.0;
-        double pageHeight = page.Height > 0 ? page.Height : 800.0;
-
-        void InspectRect(PdfRectangle r)
-        {
-            if (r.Height <= 2.8 && r.Width >= pageWidth * 0.22)
-            {
-                hYs.Add((r.Bottom + r.Top) / 2.0);
-            }
-            else if (r.Width <= 2.8 && r.Height >= pageHeight * 0.10)
-            {
-                double vx = (r.Left + r.Right) / 2.0;
-                vXs.Add(vx);
-                vertSegments.Add(new VerticalLineSegment(vx, r.Bottom, r.Top));
-            }
-        }
-
-        foreach (var path in paths)
-        {
-            var pathRect = path.GetBoundingRectangle();
-            if (pathRect != null) InspectRect(pathRect.Value);
-
-            foreach (var subpath in path)
-            {
-                var subRect = subpath.GetBoundingRectangle();
-                if (subRect != null) InspectRect(subRect.Value);
-
-                foreach (var cmd in subpath.Commands)
-                {
-                    if (cmd is PdfSubpath.Line lineCmd)
-                    {
-                        double dx = Math.Abs(lineCmd.To.X - lineCmd.From.X);
-                        double dy = Math.Abs(lineCmd.To.Y - lineCmd.From.Y);
-                        if (dy <= 2.0 && dx >= pageWidth * 0.22)
-                        {
-                            hYs.Add((lineCmd.From.Y + lineCmd.To.Y) / 2.0);
-                        }
-                        else if (dx <= 2.0 && dy >= pageHeight * 0.10)
-                        {
-                            double vx = (lineCmd.From.X + lineCmd.To.X) / 2.0;
-                            vXs.Add(vx);
-                            vertSegments.Add(new VerticalLineSegment(vx, Math.Min(lineCmd.From.Y, lineCmd.To.Y), Math.Max(lineCmd.From.Y, lineCmd.To.Y)));
-                        }
-                    }
-                }
-            }
-        }
-
-        var rowLines = ClusterCoordinates(hYs, tolerance: 2.5).OrderByDescending(y => y).ToList();
-        var colLines = ClusterCoordinates(vXs, tolerance: 2.5).OrderBy(x => x).ToList();
+        PdfPigStrikethroughService.ExtractGridLineCandidates(page, letters, out var rowLines, out var colLines, out _);
 
         if (rowLines.Count < 4 || colLines.Count < 3)
         {
@@ -110,7 +43,7 @@ public static class PdfPigGridExtractor
 
         // Character-level glyph strikethrough check with vertical column and horizontal row isolation
         var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(letters, strikeSegments, colLines, rowLines);
-        var allWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
+        var allWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs, colLines);
 
         double tableTop = rowLines[0];
         double tableBottom = rowLines[^1];
@@ -275,7 +208,7 @@ public static class PdfPigGridExtractor
             }
         }
 
-        // 3. Zero-Drop Guarantee (Orphan Word Check): snap any unassigned table word to its nearest (Row, Col) cell
+        // Snap any unassigned table words to the nearest row and column
         var orphanWords = tableWords.Where(w => !assignedWords.Contains(w)).ToList();
         if (orphanWords.Count > 0 && rowBands.Count > 0)
         {
@@ -387,9 +320,20 @@ public static class PdfPigGridExtractor
                 var cell = extractedGrid[r][descCol];
                 if (string.IsNullOrWhiteSpace(cell) || cell.Contains("~~")) continue;
                 var band = rowBands[r];
+                var descWords = band.CellWordLists[descCol + firstActiveCol];
+                if (descWords.Count == 0) continue;
+
+                double wordsMinY = descWords.Min(w => w.Bottom);
+                double wordsMaxY = descWords.Max(w => w.Top);
+                int distinctLines = descWords
+                    .Select(w => Math.Round((w.Bottom + w.Top) / 2.0 / 6.0))
+                    .Distinct()
+                    .Count();
+
                 bool hasStrikeInDesc = strikeSegments.Any(s =>
-                    s.CenterY >= band.YBot && s.CenterY <= band.YTop &&
-                    Math.Max(0.0, Math.Min(s.Right, descRight) - Math.Max(s.Left, descLeft)) >= Math.Min(12.0, (descRight - descLeft) * 0.35));
+                    s.CenterY >= wordsMinY && s.CenterY <= wordsMaxY &&
+                    Math.Max(0.0, Math.Min(s.Right, descRight) - Math.Max(s.Left, descLeft)) >=
+                        (distinctLines <= 1 ? Math.Min(12.0, (descRight - descLeft) * 0.35) : (descRight - descLeft) * 0.60));
                 if (hasStrikeInDesc)
                 {
                     extractedGrid[r][descCol] = PdfPigStrikethroughService.NormalizeCellText($"~~{cell.Trim()}~~");
@@ -416,35 +360,5 @@ public static class PdfPigGridExtractor
         var metaSuffix = metadataNotes.Count > 0 ? $" {string.Join("; ", metadataNotes)}." : string.Empty;
         diagnostics = $"GridTable extracted: {tableRows.Count} rows, {maxCols} cols. Strikethrough segments: {strikeSegments.Count}. Table words retained: {assignedWords.Count}/{tableWords.Count}.{metaSuffix}";
         return true;
-    }
-
-    private static List<double> ClusterCoordinates(List<double> coords, double tolerance)
-    {
-        var result = new List<double>();
-        if (coords.Count == 0) return result;
-
-        var sorted = coords.OrderBy(x => x).ToList();
-        double sum = sorted[0];
-        int count = 1;
-        double anchor = sorted[0];
-
-        for (int i = 1; i < sorted.Count; i++)
-        {
-            if (sorted[i] - anchor <= tolerance)
-            {
-                sum += sorted[i];
-                count++;
-            }
-            else
-            {
-                result.Add(sum / count);
-                anchor = sorted[i];
-                sum = sorted[i];
-                count = 1;
-            }
-        }
-
-        result.Add(sum / count);
-        return result;
     }
 }

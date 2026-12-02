@@ -5,22 +5,13 @@ using PdfSolverMvc.Models;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Dedicated CsvExportService for RFC 4180 compliant CSV exports and CSV Preview synchronization.
-/// Serves as the single source of truth so Strikethroughs menu, Position-Exact CSV preview, and .csv export
-/// share the exact same normalized and strikethrough-mapped cell grid.
-/// </summary>
+// Builds normalized table rows and RFC 4180 CSV exports for both UI preview and download.
 public class CsvExportService
 {
     private static readonly Regex StruckSpanRegex = new(@"~~(.*?)~~", RegexOptions.Compiled);
     private static readonly Regex AlphanumericRegex = new(@"[A-Za-z0-9]", RegexOptions.Compiled);
     private static readonly Regex WhitespaceRegex = new(@"\s+", RegexOptions.Compiled);
 
-    /// <summary>
-    /// Single source of truth for both CSV Preview and CSV Export:
-    /// builds normalized table rows, maps any struck items from StruckCellsMask and page.Content
-    /// into their corresponding cells, enforces row-level consistency, and trims empty spacer columns.
-    /// </summary>
     public static List<List<string>> BuildNormalizedCsvRows(PdfPageContent page)
     {
         if (page == null) return new List<List<string>>();

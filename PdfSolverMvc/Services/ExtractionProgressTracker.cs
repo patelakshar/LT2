@@ -1,8 +1,6 @@
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Lightweight progress tracker for in-flight PDF extraction jobs.
-/// </summary>
+// Keeps track of in-progress PDF extraction jobs for UI polling.
 public class ExtractionProgressTracker
 {
     private readonly Dictionary<string, JobProgress> _jobs = new();

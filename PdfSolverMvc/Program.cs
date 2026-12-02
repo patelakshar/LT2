@@ -59,13 +59,11 @@ builder.Services.AddDbContext<AppDbContext>(options =>
 
 builder.Services.AddScoped<IOcrService, OcrService>();
 builder.Services.AddHttpClient<IGeminiService, GeminiService>();
-builder.Services.AddHttpClient<GeminiVisionExtractor>();
 builder.Services.AddScoped<IPdfExtractionService, PdfExtractionService>();
 builder.Services.AddSingleton<ExtractionProgressTracker>();
 builder.Services.AddScoped<ExcelExportService>();
 builder.Services.AddScoped<CsvExportService>();
 builder.Services.AddScoped<ExportService>();
-builder.Services.AddScoped<PdfExtractionOrchestrator>();
 
 var app = builder.Build();
 

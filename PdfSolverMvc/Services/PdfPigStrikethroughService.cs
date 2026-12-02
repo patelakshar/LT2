@@ -6,12 +6,7 @@ using UglyToad.PdfPig.Graphics.Colors;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Dedicated strikethrough detection service for UglyToad.PdfPig.
-/// Enforces character-level strike detection, strict line/row ownership,
-/// guards against standalone dash/punctuation false positives,
-/// and applies the row-level consistency rule for deleted rows.
-/// </summary>
+// Handles strikethrough detection, word grouping, and text cleanup for PdfPig.
 public static class PdfPigStrikethroughService
 {
     public sealed record StrikeSegment(
@@ -20,7 +15,9 @@ public static class PdfPigStrikethroughService
         double CenterY,
         double Height,
         string ColorHex,
-        bool IsAnnotation = false);
+        bool IsAnnotation = false,
+        double? StartY = null,
+        double? EndY = null);
 
     public sealed record LetterBox(
         char Character,
@@ -34,7 +31,8 @@ public static class PdfPigStrikethroughService
         double Width,
         string ColorHex,
         bool IsStruck,
-        StrikeSegment? MatchedStrike = null);
+        StrikeSegment? MatchedStrike = null,
+        string? FullValue = null);
 
     public sealed record WordBox(
         double Left,
@@ -81,60 +79,141 @@ public static class PdfPigStrikethroughService
     {
         var raw = new List<StrikeSegment>();
         double pageWidth = page.Width > 0 ? page.Width : 600.0;
+        var letters = page.Letters ?? Array.Empty<Letter>();
 
         if (horizontalBorders == null)
         {
-            DetectTableHorizontalBorders(page, out horizontalBorders, out var detectedTableWidth);
-            tableWidth ??= detectedTableWidth;
+            ExtractGridLineCandidates(page, letters, out var detectedRows, out var detectedCols, out _);
+            if (detectedRows.Count >= 4 && detectedCols.Count >= 3)
+            {
+                horizontalBorders = detectedRows;
+                tableWidth ??= detectedCols[^1] - detectedCols[0];
+            }
         }
 
         double maxStrikeWidth = tableWidth.HasValue && tableWidth.Value > 0
             ? Math.Min(tableWidth.Value * 0.95, pageWidth * 0.85)
             : pageWidth * 0.80;
 
-        bool IsTableBorder(double cy, double width, bool isAnnotation)
+        bool CrossesTextMidBand(double left, double right, double y0, double y1)
         {
-            if (isAnnotation) return false;
-            if (width >= maxStrikeWidth) return true;
-            if (tableWidth.HasValue && tableWidth.Value > 0 && width >= tableWidth.Value * 0.92)
+            if (letters.Count == 0) return false;
+            int crossed = 0;
+            foreach (var letter in letters)
             {
-                return true;
-            }
-            if (horizontalBorders != null && horizontalBorders.Any(by => Math.Abs(by - cy) <= 2.5))
-            {
-                return true;
+                if (string.IsNullOrEmpty(letter.Value) || !char.IsLetterOrDigit(letter.Value[0])) continue;
+                var b = letter.BoundingBox;
+                double cx = (b.Left + b.Right) / 2.0;
+                if (cx < left || cx > right) continue;
+                double lh = Math.Max(0.5, b.Top - b.Bottom);
+                double segY = Math.Abs(y1 - y0) <= 0.5 || right <= left
+                    ? (y0 + y1) / 2.0
+                    : y0 + (y1 - y0) * ((cx - left) / (right - left));
+                if (segY >= b.Bottom + 0.20 * lh && segY <= b.Bottom + 0.80 * lh)
+                {
+                    crossed++;
+                    if (crossed >= 2) return true;
+                }
             }
             return false;
         }
 
-        void AddIfValid(double left, double right, double cy, double height, string colorHex, bool isAnnotation)
+        bool IsTableBorder(double left, double right, double cy, double y0, double y1, double width, bool isAnnotation)
+        {
+            if (isAnnotation) return false;
+            if (horizontalBorders != null && horizontalBorders.Any(by => Math.Abs(by - cy) <= 2.5))
+            {
+                return true;
+            }
+            bool looksLikeBorderWidth = width >= maxStrikeWidth ||
+                (tableWidth.HasValue && tableWidth.Value > 0 && width >= tableWidth.Value * 0.92);
+            if (looksLikeBorderWidth)
+            {
+                // Full-row crossout lines pass directly through text mid-band; table borders sit between rows.
+                return !CrossesTextMidBand(left, right, y0, y1);
+            }
+            return false;
+        }
+
+        void AddIfValid(double left, double right, double cy, double height, string colorHex, bool isAnnotation, double? startY = null, double? endY = null)
         {
             double width = right - left;
-            if (width > height * 2.0 && !IsTableBorder(cy, width, isAnnotation))
+            double y0 = startY ?? cy;
+            double y1 = endY ?? cy;
+            if (width >= 3.0 && width > height * 1.35 && !IsTableBorder(left, right, cy, y0, y1, width, isAnnotation))
             {
-                raw.Add(new StrikeSegment(left, right, cy, height, colorHex, isAnnotation));
+                raw.Add(new StrikeSegment(left, right, cy, height, colorHex, isAnnotation, startY, endY));
             }
         }
 
-        // 1. PDF Annotations (/StrikeOut)
+        void TryAddLineSegment(PdfPoint from, PdfPoint to, string pathHex, double? boxTop = null, double? boxBottom = null)
+        {
+            double dx = Math.Abs(to.X - from.X);
+            double dy = Math.Abs(to.Y - from.Y);
+            if (dx < 3.0) return;
+
+            bool isHorizontalOrGentlySlanted = dy <= 5.0 && dx > Math.Max(0.5, dy) * 1.5;
+            bool isWordScaleDiagonal = dy > 0.5 && dy <= 40.0 && dx >= 5.0 && dy <= dx * 1.6;
+            if (!isHorizontalOrGentlySlanted && !isWordScaleDiagonal) return;
+
+            double cy = (from.Y + to.Y) / 2.0;
+            if (boxTop.HasValue && boxBottom.HasValue && dy <= 1.5 &&
+                (Math.Abs(cy - boxTop.Value) <= 1.2 || Math.Abs(cy - boxBottom.Value) <= 1.2))
+            {
+                return;
+            }
+
+            bool fromIsLeft = from.X <= to.X;
+            double left = fromIsLeft ? from.X : to.X;
+            double right = fromIsLeft ? to.X : from.X;
+            double startY = fromIsLeft ? from.Y : to.Y;
+            double endY = fromIsLeft ? to.Y : from.Y;
+            bool hasSlope = dy > 0.5;
+            AddIfValid(left, right, cy, Math.Max(0.12, dy), pathHex, isAnnotation: false,
+                hasSlope ? startY : null, hasSlope ? endY : null);
+        }
+
+        // 1. PDF Annotations (/StrikeOut) — annotations span full text line height (8-30pt), not 2.5pt
         try
         {
             var annotations = page.GetAnnotations();
             foreach (var annot in annotations)
             {
-                if (annot.Type == UglyToad.PdfPig.Annotations.AnnotationType.StrikeOut)
+                if (annot.Type != UglyToad.PdfPig.Annotations.AnnotationType.StrikeOut) continue;
+
+                if (annot.QuadPoints is { Count: > 0 })
                 {
-                    var rect = annot.Rectangle;
-                    if (rect.Width > rect.Height * 2.0 && rect.Height <= 2.5)
+                    foreach (var quad in annot.QuadPoints)
                     {
-                        AddIfValid(rect.Left, rect.Right, (rect.Bottom + rect.Top) / 2.0, rect.Height, "#FF0000", isAnnotation: true);
+                        if (quad.Points.Length < 4) continue;
+                        double minX = double.MaxValue, maxX = double.MinValue;
+                        double minY = double.MaxValue, maxY = double.MinValue;
+                        foreach (var pt in quad.Points)
+                        {
+                            if (pt.X < minX) minX = pt.X;
+                            if (pt.X > maxX) maxX = pt.X;
+                            if (pt.Y < minY) minY = pt.Y;
+                            if (pt.Y > maxY) maxY = pt.Y;
+                        }
+                        double qh = Math.Max(0.5, maxY - minY);
+                        if (maxX - minX >= 3.0)
+                        {
+                            raw.Add(new StrikeSegment(minX, maxX, (minY + maxY) / 2.0, qh, "#FF0000", IsAnnotation: true));
+                        }
                     }
+                    continue;
+                }
+
+                var rect = annot.Rectangle;
+                if (rect.Width >= 3.0 && rect.Height > 0.5)
+                {
+                    raw.Add(new StrikeSegment(rect.Left, rect.Right, (rect.Bottom + rect.Top) / 2.0, rect.Height, "#FF0000", IsAnnotation: true));
                 }
             }
         }
         catch { }
 
-        // 2. Vector Paths (BOTH stroked horizontal lines AND thin filled rectangles across all colors)
+        // 2. Vector Paths (stroked lines, thin filled rectangles, slanted/diagonal strikes, Bezier curves)
         var paths = GetPagePaths(page);
         if (paths != null)
         {
@@ -150,7 +229,7 @@ public static class PdfPigStrikethroughService
                 if (pathRect != null)
                 {
                     var r = pathRect.Value;
-                    if (r.Height <= 3.0 && r.Width >= 6.0 && r.Width > r.Height * 2.0)
+                    if (r.Height <= 3.0 && r.Width >= 3.0 && r.Width > r.Height * 1.5)
                     {
                         AddIfValid(r.Left, r.Right, (r.Bottom + r.Top) / 2.0, r.Height, pathHex, isAnnotation: false);
                     }
@@ -162,31 +241,29 @@ public static class PdfPigStrikethroughService
                     if (subRect != null)
                     {
                         var r = subRect.Value;
-                        if (r.Height <= 3.0 && r.Width >= 6.0 && r.Width > r.Height * 2.0)
+                        if (r.Height <= 3.0 && r.Width >= 3.0 && r.Width > r.Height * 1.5)
                         {
                             AddIfValid(r.Left, r.Right, (r.Bottom + r.Top) / 2.0, r.Height, pathHex, isAnnotation: false);
                         }
                     }
 
-                    // Skip horizontal edges inside 2D box/cell-border subpaths that also draw vertical borders
                     bool isBoxSubpath = subRect != null &&
-                                        subRect.Value.Height > 3.0 &&
-                                        sp.Commands.OfType<PdfSubpath.Line>().Any(l => Math.Abs(l.To.Y - l.From.Y) > 3.0);
-                    if (isBoxSubpath) continue;
+                                        subRect.Value.Height > 3.5 &&
+                                        sp.Commands.OfType<PdfSubpath.Line>().Any(l => Math.Abs(l.To.X - l.From.X) <= 2.0 && Math.Abs(l.To.Y - l.From.Y) > 3.5);
+                    double? boxTop = isBoxSubpath ? subRect!.Value.Top : null;
+                    double? boxBottom = isBoxSubpath ? subRect!.Value.Bottom : null;
 
                     foreach (var cmd in sp.Commands)
                     {
                         if (cmd is PdfSubpath.Line lineCmd)
                         {
-                            double dx = Math.Abs(lineCmd.To.X - lineCmd.From.X);
-                            double dy = Math.Abs(lineCmd.To.Y - lineCmd.From.Y);
-                            // Stroked horizontal lines across all colors: |y1 - y0| <= 0.5pt
-                            if (dy <= 0.5 && dx >= 4.0 && dx > Math.Max(0.5, dy) * 2.0)
+                            TryAddLineSegment(lineCmd.From, lineCmd.To, pathHex, boxTop, boxBottom);
+                        }
+                        else if (cmd is PdfSubpath.CubicBezierCurve bezier)
+                        {
+                            foreach (var segLine in bezier.ToLines(6))
                             {
-                                double cy = (lineCmd.From.Y + lineCmd.To.Y) / 2.0;
-                                double left = Math.Min(lineCmd.From.X, lineCmd.To.X);
-                                double right = Math.Max(lineCmd.From.X, lineCmd.To.X);
-                                AddIfValid(left, right, cy, Math.Max(0.12, dy), pathHex, isAnnotation: false);
+                                TryAddLineSegment(segLine.From, segLine.To, pathHex, boxTop, boxBottom);
                             }
                         }
                     }
@@ -199,11 +276,11 @@ public static class PdfPigStrikethroughService
         // O(N log N) sort by midY (CenterY), then Left
         var sorted = raw.OrderBy(s => s.CenterY).ThenBy(s => s.Left).ToList();
 
-        // O(N) single-pass merge for adjacent collinear segments on same midY
+        // O(N) single-pass merge for adjacent collinear horizontal segments on same midY
         var merged = new List<StrikeSegment>(sorted.Count);
         foreach (var seg in sorted)
         {
-            if (merged.Count > 0)
+            if (merged.Count > 0 && seg.StartY == null && merged[^1].StartY == null)
             {
                 var last = merged[^1];
                 if (last.IsAnnotation == seg.IsAnnotation &&
@@ -224,7 +301,7 @@ public static class PdfPigStrikethroughService
         }
 
         return merged
-            .Where(s => !IsTableBorder(s.CenterY, s.Right - s.Left, s.IsAnnotation))
+            .Where(s => !IsTableBorder(s.Left, s.Right, s.CenterY, s.StartY ?? s.CenterY, s.EndY ?? s.CenterY, s.Right - s.Left, s.IsAnnotation))
             .OrderBy(s => s.CenterY)
             .ToList();
     }
@@ -237,27 +314,39 @@ public static class PdfPigStrikethroughService
 #pragma warning restore CS0618
     }
 
-    private static void DetectTableHorizontalBorders(Page page, out List<double>? rowLines, out double? tableWidth)
+    /// <summary>
+    /// Shared grid border detector used by both PdfPigGridExtractor and PdfPigStrikethroughService.
+    /// Merges collinear per-cell border segments and excludes horizontal lines passing through text mid-bands.
+    /// </summary>
+    internal static void ExtractGridLineCandidates(
+        Page page,
+        IReadOnlyList<Letter> letters,
+        out List<double> rowLines,
+        out List<double> colLines,
+        out List<(double X, double YBottom, double YTop)> verticalSegments)
     {
-        rowLines = null;
-        tableWidth = null;
+        rowLines = new List<double>();
+        colLines = new List<double>();
+        verticalSegments = new List<(double X, double YBottom, double YTop)>();
+
         var paths = GetPagePaths(page);
         if (paths == null || paths.Count == 0) return;
 
         double pageWidth = page.Width > 0 ? page.Width : 600.0;
         double pageHeight = page.Height > 0 ? page.Height : 800.0;
-        var hYs = new List<double>();
-        var vXs = new List<double>();
+
+        var rawH = new List<(double Y, double Left, double Right)>();
+        var rawV = new List<(double X, double Bottom, double Top)>();
 
         void InspectRect(PdfRectangle r)
         {
-            if (r.Height <= 2.8 && r.Width >= pageWidth * 0.22)
+            if (r.Height <= 2.8 && r.Width >= 8.0)
             {
-                hYs.Add((r.Bottom + r.Top) / 2.0);
+                rawH.Add(((r.Bottom + r.Top) / 2.0, r.Left, r.Right));
             }
-            else if (r.Width <= 2.8 && r.Height >= pageHeight * 0.10)
+            if (r.Width <= 2.8 && r.Height >= 6.0)
             {
-                vXs.Add((r.Left + r.Right) / 2.0);
+                rawV.Add(((r.Left + r.Right) / 2.0, r.Bottom, r.Top));
             }
         }
 
@@ -277,26 +366,146 @@ public static class PdfPigStrikethroughService
                     {
                         double dx = Math.Abs(lineCmd.To.X - lineCmd.From.X);
                         double dy = Math.Abs(lineCmd.To.Y - lineCmd.From.Y);
-                        if (dy <= 2.0 && dx >= pageWidth * 0.22)
+                        if (dy <= 2.0 && dx >= 8.0)
                         {
-                            hYs.Add((lineCmd.From.Y + lineCmd.To.Y) / 2.0);
+                            rawH.Add(((lineCmd.From.Y + lineCmd.To.Y) / 2.0,
+                                Math.Min(lineCmd.From.X, lineCmd.To.X),
+                                Math.Max(lineCmd.From.X, lineCmd.To.X)));
                         }
-                        else if (dx <= 2.0 && dy >= pageHeight * 0.10)
+                        else if (dx <= 2.0 && dy >= 6.0)
                         {
-                            vXs.Add((lineCmd.From.X + lineCmd.To.X) / 2.0);
+                            rawV.Add(((lineCmd.From.X + lineCmd.To.X) / 2.0,
+                                Math.Min(lineCmd.From.Y, lineCmd.To.Y),
+                                Math.Max(lineCmd.From.Y, lineCmd.To.Y)));
                         }
                     }
                 }
             }
         }
 
-        var clusteredRows = ClusterCoords(hYs, 2.5);
-        var clusteredCols = ClusterCoords(vXs, 2.5);
-        if (clusteredRows.Count >= 4 && clusteredCols.Count >= 3)
+        bool HorizontalLineCrossesTextMidBand(double y, double left, double right)
         {
-            rowLines = clusteredRows;
-            tableWidth = clusteredCols[^1] - clusteredCols[0];
+            if (letters == null || letters.Count == 0) return false;
+            int crossed = 0;
+            foreach (var letter in letters)
+            {
+                if (string.IsNullOrEmpty(letter.Value) || !char.IsLetterOrDigit(letter.Value[0])) continue;
+                var b = letter.BoundingBox;
+                double cx = (b.Left + b.Right) / 2.0;
+                if (cx < left || cx > right) continue;
+                double lh = Math.Max(0.5, b.Top - b.Bottom);
+                if (y >= b.Bottom + 0.20 * lh && y <= b.Bottom + 0.80 * lh)
+                {
+                    crossed++;
+                    if (crossed >= 2) return true;
+                }
+            }
+            return false;
         }
+
+        // Merge collinear horizontal spans by Y so per-cell border segments aggregate cleanly
+        var hYs = new List<double>();
+        var sortedH = rawH.OrderBy(h => h.Y).ThenBy(h => h.Left).ToList();
+        int idx = 0;
+        while (idx < sortedH.Count)
+        {
+            double anchorY = sortedH[idx].Y;
+            var group = new List<(double Y, double Left, double Right)>();
+            while (idx < sortedH.Count && sortedH[idx].Y - anchorY <= 1.8)
+            {
+                group.Add(sortedH[idx]);
+                idx++;
+            }
+
+            // Merge X intervals in this Y band (tolerance 6pt across cell vertical dividers)
+            var xIntervals = group.OrderBy(g => g.Left).ToList();
+            double curL = xIntervals[0].Left;
+            double curR = xIntervals[0].Right;
+            double sumY = xIntervals[0].Y;
+            int cntY = 1;
+
+            void EmitHSpan(double avgY, double left, double right)
+            {
+                if (right - left >= pageWidth * 0.22 && !HorizontalLineCrossesTextMidBand(avgY, left, right))
+                {
+                    hYs.Add(avgY);
+                }
+            }
+
+            for (int k = 1; k < xIntervals.Count; k++)
+            {
+                if (xIntervals[k].Left <= curR + 6.0)
+                {
+                    curR = Math.Max(curR, xIntervals[k].Right);
+                    sumY += xIntervals[k].Y;
+                    cntY++;
+                }
+                else
+                {
+                    EmitHSpan(sumY / cntY, curL, curR);
+                    curL = xIntervals[k].Left;
+                    curR = xIntervals[k].Right;
+                    sumY = xIntervals[k].Y;
+                    cntY = 1;
+                }
+            }
+            EmitHSpan(sumY / cntY, curL, curR);
+        }
+
+        // Merge collinear vertical spans by X so cell-by-cell vertical edges aggregate cleanly
+        var vXs = new List<double>();
+        var sortedV = rawV.OrderBy(v => v.X).ThenBy(v => v.Bottom).ToList();
+        idx = 0;
+        while (idx < sortedV.Count)
+        {
+            double anchorX = sortedV[idx].X;
+            var group = new List<(double X, double Bottom, double Top)>();
+            while (idx < sortedV.Count && sortedV[idx].X - anchorX <= 1.8)
+            {
+                group.Add(sortedV[idx]);
+                idx++;
+            }
+
+            var yIntervals = group.OrderBy(g => g.Bottom).ToList();
+            double curB = yIntervals[0].Bottom;
+            double curT = yIntervals[0].Top;
+            double sumX = yIntervals[0].X;
+            int cntX = 1;
+
+            var vSegs = new List<(double X, double YBottom, double YTop)>();
+
+            void EmitVSpan(double avgX, double bot, double top)
+            {
+                if (top - bot >= pageHeight * 0.10)
+                {
+                    vXs.Add(avgX);
+                    vSegs.Add((avgX, bot, top));
+                }
+            }
+
+            for (int k = 1; k < yIntervals.Count; k++)
+            {
+                if (yIntervals[k].Bottom <= curT + 6.0)
+                {
+                    curT = Math.Max(curT, yIntervals[k].Top);
+                    sumX += yIntervals[k].X;
+                    cntX++;
+                }
+                else
+                {
+                    EmitVSpan(sumX / cntX, curB, curT);
+                    curB = yIntervals[k].Bottom;
+                    curT = yIntervals[k].Top;
+                    sumX = yIntervals[k].X;
+                    cntX = 1;
+                }
+            }
+            EmitVSpan(sumX / cntX, curB, curT);
+            verticalSegments.AddRange(vSegs);
+        }
+
+        rowLines = ClusterCoords(hYs, 2.5).OrderByDescending(y => y).ToList();
+        colLines = ClusterCoords(vXs, 2.5).OrderBy(x => x).ToList();
     }
 
     private static List<double> ClusterCoords(List<double> coords, double tolerance)
@@ -329,9 +538,20 @@ public static class PdfPigStrikethroughService
         return result;
     }
 
+    private static double GetSegmentYAt(StrikeSegment seg, double x)
+    {
+        if (seg.StartY.HasValue && seg.EndY.HasValue && seg.Right > seg.Left)
+        {
+            double t = Math.Clamp((x - seg.Left) / (seg.Right - seg.Left), 0.0, 1.0);
+            return seg.StartY.Value + (seg.EndY.Value - seg.StartY.Value) * t;
+        }
+        return seg.CenterY;
+    }
+
     /// <summary>
-    /// Checks letter-level strikethrough using 25%-75% vertical mid-band,
-    /// >= 65% glyph width overlap, strict table column/row isolation, and guards against flagging standalone punctuation.
+    /// Checks letter-level strikethrough using 20%-80% vertical mid-band,
+    /// >= 60% glyph width overlap (with >= 65% word-level verification), strict table column/row isolation,
+    /// diagonal/slanted strike interpolation, and guards against flagging standalone punctuation.
     /// </summary>
     public static List<LetterBox> CheckGlyphsStrikethrough(
         IReadOnlyList<Letter> letters,
@@ -362,9 +582,9 @@ public static class PdfPigStrikethroughService
             double lh = Math.Max(0.5, b.Top - b.Bottom);
             double cy = (b.Bottom + b.Top) / 2.0;
 
-            // Strict mid-band vertical intersection: middle 25%-75% of glyph bounding-box height
-            double midBot = b.Bottom + 0.25 * lh;
-            double midTop = b.Bottom + 0.75 * lh;
+            // Mid-band vertical intersection: 20%-80% of glyph bounding-box height
+            double midBot = b.Bottom + 0.20 * lh;
+            double midTop = b.Bottom + 0.80 * lh;
 
             // Strict table row bounds: gridH[r+1] <= centerY < gridH[r]
             double rowBot = double.NegativeInfinity;
@@ -373,10 +593,11 @@ public static class PdfPigStrikethroughService
             {
                 for (int r = 0; r < sortedRowGrid.Count - 1; r++)
                 {
-                    if (cy >= sortedRowGrid[r + 1] && cy < sortedRowGrid[r])
+                    bool inUpper = r == 0 ? cy <= sortedRowGrid[0] + 2.0 : cy < sortedRowGrid[r];
+                    if (cy >= sortedRowGrid[r + 1] && inUpper)
                     {
                         rowBot = sortedRowGrid[r + 1];
-                        rowTop = sortedRowGrid[r];
+                        rowTop = r == 0 ? sortedRowGrid[0] + 2.0 : sortedRowGrid[r];
                         break;
                     }
                 }
@@ -399,7 +620,7 @@ public static class PdfPigStrikethroughService
                 }
             }
 
-            bool isAlphanumeric = char.IsLetterOrDigit(letter.Value[0]);
+            bool isAlphanumeric = letter.Value.Any(char.IsLetterOrDigit);
             bool isStruck = false;
             StrikeSegment? matchedStrike = null;
 
@@ -407,30 +628,35 @@ public static class PdfPigStrikethroughService
             {
                 foreach (var seg in strikeSegments)
                 {
+                    if (cx < seg.Left - lw || cx > seg.Right + lw) continue;
+
+                    double segY = GetSegmentYAt(seg, cx);
+
                     // Enforce same row bounds so strikes never bleed across rows
-                    if (sortedRowGrid != null && (seg.CenterY < rowBot - 0.5 || seg.CenterY > rowTop + 0.5))
+                    if (sortedRowGrid != null && (segY < rowBot - 0.5 || segY > rowTop + 0.5))
                     {
                         continue;
                     }
 
-                    // Strict vertical match: strikeMidY must pass through middle 25%-75% of glyph height
-                    if (seg.CenterY < midBot || seg.CenterY > midTop) continue;
+                    // Match vertical band: annotations span line height; vector strokes use thin half-height around interpolated Y
+                    double halfBand = seg.IsAnnotation ? Math.Max(0.5, seg.Height / 2.0) : Math.Min(1.25, Math.Max(0.25, seg.Height / 2.0));
+                    if (segY + halfBand < midBot || segY - halfBand > midTop) continue;
 
                     // Standalone punctuation/dash guard:
                     // If glyph is non-alphanumeric, require line width >= Math.Max(lw * 0.75, 6.0)
                     double segWidth = seg.Right - seg.Left;
-                    if (!isAlphanumeric && segWidth < Math.Max(lw * 0.75, 6.0))
+                    if (!isAlphanumeric && !seg.IsAnnotation && segWidth < Math.Max(lw * 0.75, 6.0))
                     {
                         continue;
                     }
 
-                    // Horizontal match: within column bounds, require >= 65% overlap of glyph width
+                    // Horizontal match: within column bounds, require >= 60% overlap of glyph width
                     double effLeft = Math.Max(seg.Left, colMinX);
                     double effRight = Math.Min(seg.Right, colMaxX);
                     if (effLeft >= effRight) continue;
 
                     double overlap = Math.Max(0.0, Math.Min(effRight, lx1) - Math.Max(effLeft, lx0));
-                    if (overlap >= 0.65 * lw)
+                    if (overlap >= 0.60 * lw)
                     {
                         isStruck = true;
                         matchedStrike = seg;
@@ -451,7 +677,8 @@ public static class PdfPigStrikethroughService
                 lw,
                 ColorToHex(letter.Color),
                 isStruck,
-                matchedStrike));
+                matchedStrike,
+                letter.Value.Length > 1 ? letter.Value : null));
         }
 
         return result;
@@ -459,11 +686,44 @@ public static class PdfPigStrikethroughService
 
     /// <summary>
     /// Assembles glyphs into stream-ordered WordBoxes, preserving character-level strikethrough status.
-    /// Enforces >= 75% word width overlap, single-character/narrow-token guards, and punctuation/dash guards.
+    /// Enforces >= 65% word width overlap, single-character/narrow-token guards, column-border isolation, and punctuation/dash guards.
     /// </summary>
-    public static List<WordBox> BuildWordsFromGlyphs(List<LetterBox> glyphs)
+    public static List<WordBox> BuildWordsFromGlyphs(List<LetterBox> glyphs, List<double>? verticalColumnGrid = null)
     {
         if (glyphs.Count == 0) return new List<WordBox>();
+
+        var sortedColGrid = verticalColumnGrid != null && verticalColumnGrid.Count >= 2
+            ? verticalColumnGrid.OrderBy(x => x).ToList()
+            : null;
+
+        static string JoinGlyphText(IEnumerable<LetterBox> chars) =>
+            string.Concat(chars.Select(c => c.FullValue ?? c.Character.ToString()));
+
+        bool CrossesColumnBorder(double x1, double x2)
+        {
+            if (sortedColGrid == null) return false;
+            double lo = Math.Min(x1, x2);
+            double hi = Math.Max(x1, x2);
+            foreach (var colX in sortedColGrid)
+            {
+                if (colX > lo + 0.5 && colX < hi - 0.5) return true;
+            }
+            return false;
+        }
+
+        (double MinX, double MaxX) GetColumnSpan(double cx)
+        {
+            if (sortedColGrid == null) return (double.NegativeInfinity, double.PositiveInfinity);
+            for (int c = 0; c < sortedColGrid.Count - 1; c++)
+            {
+                bool isLast = c == sortedColGrid.Count - 2;
+                if (cx >= sortedColGrid[c] && (isLast ? cx <= sortedColGrid[c + 1] : cx < sortedColGrid[c + 1]))
+                {
+                    return (sortedColGrid[c], sortedColGrid[c + 1]);
+                }
+            }
+            return (double.NegativeInfinity, double.PositiveInfinity);
+        }
 
         var rawEntries = new List<(
             List<LetterBox> Chars,
@@ -484,7 +744,7 @@ public static class PdfPigStrikethroughService
         {
             if (currentChars.Count == 0) return;
 
-            string plainText = new string(currentChars.Select(c => c.Character).ToArray()).Trim();
+            string plainText = JoinGlyphText(currentChars).Trim();
             if (!string.IsNullOrEmpty(plainText))
             {
                 double left = currentChars.Min(c => c.Left);
@@ -521,7 +781,7 @@ public static class PdfPigStrikethroughService
         LetterBox? prev = null;
         foreach (var glyph in glyphs)
         {
-            if (char.IsWhiteSpace(glyph.Character))
+            if (char.IsWhiteSpace(glyph.Character) && string.IsNullOrWhiteSpace(glyph.FullValue))
             {
                 Flush();
                 prev = null;
@@ -536,7 +796,8 @@ public static class PdfPigStrikethroughService
             }
 
             double charHeight = Math.Max(4.0, Math.Max(prev.Height, glyph.Height));
-            double avgCharWidth = Math.Max(charHeight * 0.48, prev.Width);
+            double clampedPrevW = Math.Min(charHeight * 0.75, Math.Max(2.0, prev.Width));
+            double avgCharWidth = Math.Max(charHeight * 0.50, clampedPrevW);
             double dy = Math.Abs(glyph.Bottom - prev.Bottom);
             double dx = glyph.Left - prev.Right;
 
@@ -545,12 +806,13 @@ public static class PdfPigStrikethroughService
                                         (char.IsDigit(glyph.Character) || glyph.Character == '.');
 
             double maxDx = isNumberContinuation
-                ? avgCharWidth * 1.35
-                : (isPunctJoin ? avgCharWidth * 1.15 : avgCharWidth * 0.72);
+                ? avgCharWidth * 0.85
+                : (isPunctJoin ? avgCharWidth * 1.15 : avgCharWidth * 0.75);
 
             bool sameWord = dy <= charHeight * 0.45 &&
                             dx >= -avgCharWidth * 0.45 &&
-                            dx <= maxDx;
+                            dx <= maxDx &&
+                            !CrossesColumnBorder(prev.CenterX, glyph.CenterX);
 
             if (sameWord)
             {
@@ -584,10 +846,12 @@ public static class PdfPigStrikethroughService
                 double baselineTol = Math.Max(entry.Height, other.Height) * 0.60;
                 if (Math.Abs(otherCy - entryCy) > baselineTol) continue;
 
-                // Ensure the strike line also crosses the middle 25%-75% band and >= 65% width of the adjacent word
-                double otherMidBot = other.Bottom + 0.25 * other.Height;
-                double otherMidTop = other.Bottom + 0.75 * other.Height;
-                if (seg.CenterY < otherMidBot || seg.CenterY > otherMidTop) continue;
+                // Ensure the strike line also crosses the middle 20%-80% band and >= 65% width of the adjacent word
+                double otherCx = (other.Left + other.Right) / 2.0;
+                double segY = GetSegmentYAt(seg, otherCx);
+                double otherMidBot = other.Bottom + 0.20 * other.Height;
+                double otherMidTop = other.Bottom + 0.80 * other.Height;
+                if (segY < otherMidBot || segY > otherMidTop) continue;
 
                 double otherOverlap = Math.Max(0.0, Math.Min(seg.Right, other.Right) - Math.Max(seg.Left, other.Left));
                 if (other.MatchedStrikes.Contains(seg) || otherOverlap >= 0.65 * other.Width)
@@ -617,7 +881,19 @@ public static class PdfPigStrikethroughService
                 // Single-character / narrow-token (< 8pt) guard
                 if (spanText.Length <= 1 || spanWidth < 8.0)
                 {
-                    bool allowed = spanStrikes.Any(seg => seg.IsAnnotation || HasContinuousLineCrossingAdjacentWord(entryIdx, seg));
+                    var (colMinX, colMaxX) = GetColumnSpan((spanLeft + spanRight) / 2.0);
+                    bool allowed = spanStrikes.Any(seg =>
+                    {
+                        if (seg.IsAnnotation || HasContinuousLineCrossingAdjacentWord(entryIdx, seg))
+                            return true;
+                        // Inside a table cell, a deliberate cell-wide strike line (>= 6pt & >= 1.15x token width) is valid
+                        if (sortedColGrid != null)
+                        {
+                            double effW = Math.Min(seg.Right, colMaxX) - Math.Max(seg.Left, colMinX);
+                            return effW >= Math.Max(spanWidth * 1.15, 6.0);
+                        }
+                        return false;
+                    });
                     if (!allowed) return false;
                 }
             }
@@ -666,7 +942,7 @@ public static class PdfPigStrikethroughService
                 {
                     if (IsSubTokenDelimiter(e.Chars[idx].Character))
                     {
-                        sb.Append(e.Chars[idx].Character);
+                        sb.Append(e.Chars[idx].FullValue ?? e.Chars[idx].Character.ToString());
                         idx++;
                         continue;
                     }
@@ -674,7 +950,7 @@ public static class PdfPigStrikethroughService
                     int subStart = idx;
                     while (idx < e.Chars.Count && !IsSubTokenDelimiter(e.Chars[idx].Character)) idx++;
                     var subChars = e.Chars.GetRange(subStart, idx - subStart);
-                    string subText = new string(subChars.Select(c => c.Character).ToArray());
+                    string subText = JoinGlyphText(subChars);
                     double subLeft = subChars.Min(c => c.Left);
                     double subRight = subChars.Max(c => c.Right);
                     var subStrikes = subChars

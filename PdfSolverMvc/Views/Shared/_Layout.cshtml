@@ -1,10 +1,11 @@
 @inject Microsoft.Extensions.Configuration.IConfiguration Configuration
+@inject PdfSolverMvc.Services.IGeminiService GeminiService
 @{
     var currentAction = ViewContext.RouteData.Values["action"]?.ToString() ?? "";
-    var apiKey = (Configuration["Gemini:ApiKey"] ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? string.Empty).Trim();
-    bool hasApiKey = !string.IsNullOrWhiteSpace(apiKey) && !apiKey.Contains("YOUR_GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase);
-    var activeModel = (Configuration["Gemini:Model"] ?? "gemini-3.8-flash").Trim();
-    var fallbackModel = (Configuration["Gemini:FallbackModel"] ?? "gemini-3.5-flash").Trim();
+    bool hasApiKey = GeminiService.IsConfigured;
+    int keyCount = GeminiService.ConfiguredKeyCount;
+    var activeModel = (Configuration["Gemini:Model"] ?? GeminiService.ActiveModel ?? "gemini-3.8-flash").Trim();
+    var modelChainText = string.Join(" → ", GeminiService.ModelChain);
 }
 <!DOCTYPE html>
 <html lang="en">
@@ -44,7 +45,7 @@
             <div class="lt-topbar-right">
                 <span class="lt-status-pill">
                     <i class="bi @(hasApiKey ? "bi-stars text-warning" : "bi-shield-check text-info")"></i>
-                    <span>@(hasApiKey ? "Hybrid Token-Saver" : "Local PDF Processing")</span>
+                    <span>@(hasApiKey ? "Local + AI Ready" : "Local Mode Only")</span>
                 </span>
 
                 <button type="button" class="lt-api-settings-btn" data-bs-toggle="modal" data-bs-target="#apiKeyStatusModal" title="AI &amp; API Key Settings">
@@ -95,19 +96,15 @@
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
                         <span class="text-muted fw-semibold">Gemini API Key</span>
                         <span class="badge @(hasApiKey ? "bg-success" : "bg-warning text-dark")">
-                            @(hasApiKey ? "Configured" : "Not Configured (Local Only)")
+                            @(hasApiKey ? $"Configured ({keyCount} {(keyCount == 1 ? "key" : "keys")})" : "Not Configured (Local Only)")
                         </span>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Primary Model</span>
-                        <code class="text-dark fw-semibold">@activeModel</code>
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Fallback Model</span>
-                        <code class="text-dark fw-semibold">@fallbackModel</code>
+                        <span class="text-muted fw-semibold">Model Order</span>
+                        <code class="text-dark fw-semibold">@modelChainText</code>
                     </div>
                     <div class="pt-3 text-muted">
-                        Digital PDFs run deterministically via <strong>PdfPig 3-Grid</strong> (0 AI tokens). Set <code>Gemini:ApiKey</code> in <code>appsettings.Development.json</code> or the <code>GEMINI_API_KEY</code> environment variable to enable scanned/vision fallback.
+                        Digital PDFs run locally via <strong>PdfPig</strong> first (0 AI tokens in Local/Hybrid modes). Add keys in <code>appsettings.Development.json</code> (<code>Gemini:ApiKeys</code>) or set <code>GEMINI_API_KEYS</code> for multi-account rotation.
                     </div>
                 </div>
                 <div class="modal-footer border-top-0">

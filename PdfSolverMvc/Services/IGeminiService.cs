@@ -35,7 +35,9 @@ public record PageLayoutPlan(
 public interface IGeminiService
 {
     bool IsConfigured { get; }
+    int ConfiguredKeyCount => IsConfigured ? 1 : 0;
     string ActiveModel { get; }
+    IReadOnlyList<string> ModelChain => new[] { ActiveModel };
 
     Task<PageLayoutPlan> AnalyzePageLayoutAsync(
         string pdfFilePath,

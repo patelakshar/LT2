@@ -6,7 +6,7 @@
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "build",
-            "program": "${workspaceFolder}/PdfSolverMvc/bin/Debug/net8.0/PdfSolverMvc.dll",
+            "program": "${workspaceFolder}/PdfSolverMvc/bin/Debug/net11.0/PdfSolverMvc.dll",
             "args": [],
             "cwd": "${workspaceFolder}/PdfSolverMvc",
             "stopAtEntry": false,

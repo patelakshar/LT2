@@ -13,21 +13,13 @@ using UglyToad.PdfPig.Graphics.Colors;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Core PDF extraction pipeline. Arranges raw PDF content into structured per-page grids:
-/// 1. Reads vector letters/paths with PdfPig (or falls back to PDFtoImage + SkiaSharp + Tesseract OCR).
-/// 2. Detects page zones (bordered tables, multi-zone splits, prose, or column-aligned matrices).
-/// 3. Groups words by Y-center into rows and X-position into columns, padding each row to a uniform
-///    2D grid (List&lt;List&lt;string&gt;&gt;) so blank cells stay aligned for UI tables and CSV export.
-/// 4. Optionally refines/extracts each page via Gemini AI and combines all pages into PdfExtractionResult.
-/// </summary>
+// Reads PDF pages using PdfPig / Tesseract OCR / Gemini AI and builds row/column grids.
 public class PdfExtractionService : IPdfExtractionService
 {
     private readonly IOcrService _ocrService;
     private readonly IGeminiService? _geminiService;
     private readonly int _minSelectableCharsPerPage;
     private readonly float _minGeminiOcrConfidence;
-    private readonly bool _alwaysExtractEveryPage;
     private readonly ILogger<PdfExtractionService> _logger;
     private readonly ExtractionProgressTracker? _progressTracker;
 
@@ -43,7 +35,6 @@ public class PdfExtractionService : IPdfExtractionService
         _progressTracker = progressTracker;
         _minSelectableCharsPerPage = Math.Max(1, configuration.GetValue<int?>("Ocr:MinSelectableCharsPerPage") ?? 15);
         _minGeminiOcrConfidence = Math.Clamp(configuration.GetValue<float?>("Gemini:MinOcrConfidenceForAutoFallback") ?? 0.65f, 0.1f, 0.95f);
-        _alwaysExtractEveryPage = configuration.GetValue<bool?>("Gemini:AlwaysExtractEveryPage") ?? false;
         _logger = logger;
     }
 
@@ -56,16 +47,6 @@ public class PdfExtractionService : IPdfExtractionService
         public double MinLeft { get; set; }
         public double MaxRight { get; set; }
         public double CenterX => (MinLeft + MaxRight) / 2.0;
-    }
-
-    private static string ColorToHex(IColor? color)
-    {
-        if (color == null) return "#000000";
-        var (r, g, b) = color.ToRGBValues();
-        int ri = (int)Math.Round(Math.Clamp(r, 0.0, 1.0) * 255.0);
-        int gi = (int)Math.Round(Math.Clamp(g, 0.0, 1.0) * 255.0);
-        int bi = (int)Math.Round(Math.Clamp(b, 0.0, 1.0) * 255.0);
-        return $"#{ri:X2}{gi:X2}{bi:X2}";
     }
 
     private static List<StrikeLine> CollectAllStrikeLines(Page page)
@@ -111,6 +92,22 @@ public class PdfExtractionService : IPdfExtractionService
             Directory.CreateDirectory(imageOutputDirectory);
         }
 
+        if (mode == ExtractionMode.FullAi && (_geminiService == null || !_geminiService.IsConfigured))
+        {
+            const string missingKeyMsg =
+                "AI-Only mode failed: No valid Gemini API key is configured. Add key(s) in Gemini:ApiKeys / Gemini:ApiKey (appsettings.Development.json) or GEMINI_API_KEYS / GEMINI_API_KEY.";
+            _logger.LogWarning(missingKeyMsg);
+            return new PdfExtractionResult(
+                0,
+                string.Empty,
+                pages,
+                "Failed",
+                "Error",
+                missingKeyMsg,
+                mode,
+                _geminiService?.ActiveModel ?? "gemini-3.8-flash");
+        }
+
         try
         {
             using var document = PdfDocument.Open(pdfFilePath, new ParsingOptions { UseLenientParsing = true });
@@ -140,22 +137,99 @@ public class PdfExtractionService : IPdfExtractionService
 
                 PdfPageContent pageContent;
 
-                if (selectableChars >= _minSelectableCharsPerPage)
+                // Mode 3 (FullAi): strictly AI-only extraction (never fall back to local PdfPig/OCR).
+                if (mode == ExtractionMode.FullAi)
                 {
-                    // PdfPig First (0 AI tokens on digital PDFs):
-                    // Run PdfPig deterministically unless FullAi mode is explicitly requested.
-                    PageLayoutPlan? layoutPlan = null;
-                    if (mode == ExtractionMode.FullAi && _geminiService is { IsConfigured: true })
+                    var refText = selectableChars >= _minSelectableCharsPerPage
+                        ? BuildCompactReferenceText(streamWords)
+                        : null;
+                    if (IsTextLikelyGarbled(refText)) refText = null;
+
+                    var aiResult = await _geminiService!.ExtractTableFromPageImageAsync(
+                        pdfFilePath,
+                        page.Number - 1,
+                        "AI-Only Mode (Full AI)",
+                        refText,
+                        cancellationToken);
+                    RecordUsage(aiResult.Usage);
+
+                    if (aiResult is not { Success: true } || aiResult.TableRows.Count == 0)
                     {
-                        var fingerprint = BuildLayoutFingerprint(page, streamWords);
-                        layoutPlan = await _geminiService.AnalyzePageLayoutAsync(pdfFilePath, page.Number - 1, fingerprint, cancellationToken);
-                        if (!layoutPlan.FromCache)
+                        var errMsg = $"AI-Only extraction failed on page {page.Number}: {aiResult.Error ?? "Gemini returned 0 rows."}";
+                        _logger.LogWarning("{Error}", errMsg);
+                        return new PdfExtractionResult(
+                            0,
+                            string.Empty,
+                            pages,
+                            "Failed",
+                            "Error",
+                            errMsg,
+                            mode,
+                            _geminiService.ActiveModel,
+                            lastModelUsed ?? _geminiService.ActiveModel,
+                            totalInputTokens,
+                            totalOutputTokens,
+                            totalThinkingTokens,
+                            totalTokens);
+                    }
+
+                    // If digital text exists and AI dropped >12% of source tokens, run one targeted AI recovery pass
+                    if (!string.IsNullOrWhiteSpace(refText) && streamWords.Count >= 15 &&
+                        !ValidatePageIntegrity(streamWords, aiResult.TableRows, out var integrityReason))
+                    {
+                        var missingHint = BuildMissingTokenHint(streamWords, aiResult.TableRows);
+                        var recoveryRef = string.IsNullOrWhiteSpace(missingHint)
+                            ? refText
+                            : $"MISSING TOKENS TO RECOVER: {missingHint}\n\n{refText}";
+
+                        var recovery = await _geminiService.ExtractTableFromPageImageAsync(
+                            pdfFilePath,
+                            page.Number - 1,
+                            $"Recover missing words ({integrityReason})",
+                            recoveryRef,
+                            cancellationToken);
+                        RecordUsage(recovery.Usage);
+
+                        if (recovery is { Success: true } && recovery.TableRows.Count > 0 &&
+                            CountWords(recovery.Content) >= CountWords(aiResult.Content))
                         {
-                            RecordUsage(layoutPlan.Usage);
+                            aiResult = recovery;
                         }
                     }
 
-                    pageContent = ExtractVectorPage(page, page.Letters, streamWords, pageRotation, layoutPlan);
+                    var aiContent = BuildContentFromRows(aiResult.TableRows);
+                    var aiSummary = string.IsNullOrWhiteSpace(aiResult.Summary)
+                        ? "Extracted via Gemini AI (AI-Only Mode)."
+                        : $"Extracted via Gemini AI (AI-Only Mode): {aiResult.Summary}";
+
+                    pageContent = new PdfPageContent
+                    {
+                        PageNumber = page.Number,
+                        ExtractionType = "AI (Gemini)",
+                        WordCount = CountWords(aiContent),
+                        Content = aiContent,
+                        TableRows = aiResult.TableRows,
+                        RotationDegrees = pageRotation,
+                        ExtractionNotes = aiSummary
+                    };
+
+                    if (!notes.Contains(aiSummary))
+                    {
+                        notes.Add(aiSummary);
+                    }
+
+                    pageContent.Images = extractedImages;
+                    pages.Add(pageContent);
+
+                    fullTextBuilder.AppendLine($"--- Page {pageContent.PageNumber} ({pageContent.ExtractionType}) ---");
+                    fullTextBuilder.AppendLine(pageContent.Content);
+                    fullTextBuilder.AppendLine();
+                    continue;
+                }
+
+                if (selectableChars >= _minSelectableCharsPerPage)
+                {
+                    pageContent = ExtractVectorPage(page, page.Letters, streamWords, pageRotation);
                     vectorPages++;
 
                     // Multi-tool cross-check: if vector text is garbled OR page has a large image with sparse text, cross-check with Tesseract OCR
@@ -213,12 +287,8 @@ public class PdfExtractionService : IPdfExtractionService
                     }
                 }
 
-
-                // Gemini AI extraction:
-                // Mode 1 (NativeOnly): never call Gemini (0 tokens)
-                // Mode 2 (TokenSaver): call only if EvaluatePageQuality or ValidatePageIntegrity flags an issue
-                // Mode 3 (FullAi): always call Gemini on every page
-                if (mode != ExtractionMode.NativeOnly && _geminiService is { IsConfigured: true })
+                // Mode 2 (TokenSaver = Local + AI): call Gemini only if quality/integrity flags an issue
+                if (mode == ExtractionMode.TokenSaver && _geminiService is { IsConfigured: true })
                 {
                     var qualityIssue = EvaluatePageQuality(pageContent, streamWords.Count);
                     if (string.IsNullOrWhiteSpace(qualityIssue) && !ValidatePageIntegrity(streamWords, pageContent.TableRows, out var integrityFail))
@@ -226,15 +296,12 @@ public class PdfExtractionService : IPdfExtractionService
                         qualityIssue = integrityFail;
                     }
 
-                    bool runGemini = (mode == ExtractionMode.FullAi) || !string.IsNullOrWhiteSpace(qualityIssue);
-                    if (runGemini)
+                    if (!string.IsNullOrWhiteSpace(qualityIssue))
                     {
-                        string aiReason = mode == ExtractionMode.FullAi
-                            ? "Full AI Mode (10/10 AI)"
-                            : (!string.IsNullOrWhiteSpace(qualityIssue) ? qualityIssue : "Quality Gate");
+                        string aiReason = qualityIssue;
 
                         GeminiExtractionResult? aiResult = null;
-                        if (mode != ExtractionMode.FullAi && pageContent.OcrConfidence.HasValue && !string.IsNullOrWhiteSpace(pageContent.Content) && pageContent.Content.Length >= 40)
+                        if (pageContent.OcrConfidence.HasValue && !string.IsNullOrWhiteSpace(pageContent.Content) && pageContent.Content.Length >= 40)
                         {
                             aiResult = await _geminiService.RepairTableFromTextAsync(pageContent.Content, aiReason, cancellationToken);
                             RecordUsage(aiResult?.Usage);
@@ -242,7 +309,10 @@ public class PdfExtractionService : IPdfExtractionService
 
                         if (aiResult is not { Success: true })
                         {
-                            var cleanRef = !IsTextLikelyGarbled(pageContent.Content) ? pageContent.Content : null;
+                            var cleanRef = streamWords.Count > 0
+                                ? BuildCompactReferenceText(streamWords)
+                                : (!IsTextLikelyGarbled(pageContent.Content) ? pageContent.Content : null);
+                            if (IsTextLikelyGarbled(cleanRef)) cleanRef = null;
                             aiResult = await _geminiService.ExtractTableFromPageImageAsync(pdfFilePath, page.Number - 1, aiReason, cleanRef, cancellationToken);
                             RecordUsage(aiResult?.Usage);
                         }
@@ -250,9 +320,9 @@ public class PdfExtractionService : IPdfExtractionService
                         int aiWordCount = aiResult is { Success: true } ? CountWords(aiResult.Content) : 0;
                         bool localIsCompleteVector = pageContent.WordCount >= 40 && !IsTextLikelyGarbled(pageContent.Content);
                         bool aiHasEnoughWords = localIsCompleteVector
-                            ? (aiWordCount >= pageContent.WordCount * 0.78 &&
-                               (pageContent.TableRows.Count < 10 || aiResult!.TableRows.Count >= pageContent.TableRows.Count * 0.65))
-                            : (streamWords.Count < 15 || aiWordCount >= streamWords.Count * 0.55 || !string.IsNullOrWhiteSpace(qualityIssue));
+                            ? (aiWordCount >= pageContent.WordCount * 0.85 &&
+                               (pageContent.TableRows.Count < 10 || aiResult!.TableRows.Count >= pageContent.TableRows.Count * 0.70))
+                            : (streamWords.Count < 15 || aiWordCount >= streamWords.Count * 0.65 || !string.IsNullOrWhiteSpace(qualityIssue));
 
                         if (aiResult is { Success: true } && aiResult.TableRows.Count > 0 && aiHasEnoughWords)
                         {
@@ -271,11 +341,17 @@ public class PdfExtractionService : IPdfExtractionService
                                 ? $"Extracted via Gemini AI ({aiReason})."
                                 : $"Extracted via Gemini AI ({aiReason}): {aiResult.Summary}";
 
-
                             if (!notes.Contains(pageContent.ExtractionNotes))
                             {
                                 notes.Add(pageContent.ExtractionNotes);
                             }
+                        }
+                        else if (aiResult is { Success: false } && !string.IsNullOrWhiteSpace(aiResult.Error))
+                        {
+                            var fallbackNote = $"Local result retained (Gemini fallback note: {aiResult.Error})";
+                            pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(pageContent.ExtractionNotes)
+                                ? fallbackNote
+                                : $"{pageContent.ExtractionNotes} | {fallbackNote}";
                         }
                     }
                 }
@@ -289,17 +365,7 @@ public class PdfExtractionService : IPdfExtractionService
             }
 
             int aiPages = pages.Count(p => p.ExtractionType.StartsWith("AI", StringComparison.OrdinalIgnoreCase));
-            string method = (vectorPages, ocrPages, aiPages, emptyScannedPages) switch
-            {
-                (> 0, 0, 0, 0) => "DirectText",
-                (0, > 0, > 0, _) => "AiEnhancedOcr",
-                (> 0, _, > 0, _) => "HybridAi",
-                (0, 0, > 0, _) => "AiRescue",
-                (0, > 0, 0, _) => "OcrFallback",
-                (> 0, > 0, 0, _) => "HybridOcr",
-                (_, 0, 0, > 0) => "NeedsOcr",
-                _ => "DirectText"
-            };
+            string method = DetermineExtractionMethod(vectorPages, ocrPages, aiPages, emptyScannedPages);
 
             string status = emptyScannedPages > 0 && vectorPages == 0 && ocrPages == 0
                 ? "PartialOcrNeeded"
@@ -339,6 +405,53 @@ public class PdfExtractionService : IPdfExtractionService
                 mode,
                 activeModel);
         }
+    }
+
+    private static string DetermineExtractionMethod(int vectorPages, int ocrPages, int aiPages, int emptyScannedPages)
+    {
+        if (vectorPages > 0 && ocrPages == 0 && aiPages == 0 && emptyScannedPages == 0) return "DirectText";
+        if (vectorPages == 0 && ocrPages > 0 && aiPages > 0) return "AiEnhancedOcr";
+        if (vectorPages > 0 && aiPages > 0) return "HybridAi";
+        if (vectorPages == 0 && ocrPages == 0 && aiPages > 0) return "AiRescue";
+        if (vectorPages == 0 && ocrPages > 0 && aiPages == 0) return "OcrFallback";
+        if (vectorPages > 0 && ocrPages > 0 && aiPages == 0) return "HybridOcr";
+        if (ocrPages == 0 && aiPages == 0 && emptyScannedPages > 0) return "NeedsOcr";
+        return "DirectText";
+    }
+
+    private static string BuildCompactReferenceText(List<WordBox> words)
+    {
+        if (words.Count == 0) return string.Empty;
+        var (_, rows) = ExtractColumnAlignedGrid(words);
+        var formatted = BuildContentFromRows(rows);
+        return string.IsNullOrWhiteSpace(formatted)
+            ? NormalizeSpaces(string.Join(" ", words.Select(w => w.Text)))
+            : formatted;
+    }
+
+    private static string BuildMissingTokenHint(List<WordBox> sourceWords, List<List<string>> aiRows)
+    {
+        var aiTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var row in aiRows)
+        {
+            foreach (var cell in row)
+            {
+                if (string.IsNullOrWhiteSpace(cell)) continue;
+                foreach (var part in cell.Replace("~~", "").Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    aiTokens.Add(part.Trim());
+                }
+            }
+        }
+
+        var missing = sourceWords
+            .Select(w => w.Text.Replace("~~", "").Trim())
+            .Where(t => t.Length >= 2 && !aiTokens.Contains(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(80)
+            .ToList();
+
+        return string.Join(", ", missing);
     }
 
     private static List<List<string>> MergePreservingNonEmptyPdfPigCells(
@@ -644,64 +757,15 @@ public class PdfExtractionService : IPdfExtractionService
         return total >= 15 && (readable / (double)total) < 0.55;
     }
 
-    private static string BuildLayoutFingerprint(Page page, List<WordBox> words)
+    private static PdfPageContent ExtractVectorPage(Page page, IReadOnlyList<Letter> filteredLetters, List<WordBox> streamWords, double pageRotation)
     {
-        int wBucket = (int)(Math.Round(page.Width / 25.0) * 25);
-        int hBucket = (int)(Math.Round(page.Height / 25.0) * 25);
-        int pathBucket = (page.Paths?.Count ?? 0) switch
-        {
-            0 => 0,
-            <= 10 => 1,
-            <= 60 => 2,
-            _ => 3
-        };
-        int wordBucket = words.Count / 40;
-        return $"{wBucket}x{hBucket}_p{pathBucket}_w{wordBucket}";
-    }
-
-    private static PdfPageContent ExtractVectorPage(Page page, IReadOnlyList<Letter> filteredLetters, List<WordBox> streamWords, double pageRotation, PageLayoutPlan? layoutPlan = null)
-    {
-        string alignedText;
-        List<List<string>> tableRows;
-        string modeLabel;
         var notes = new List<string>();
-        int streamWordCount = Math.Max(1, streamWords.Count);
-
-        if (layoutPlan is { Success: true } && layoutPlan.PageType == "prose")
-        {
-            (alignedText, tableRows) = ExtractProseRows(streamWords);
-            modeLabel = "Vector (AI-Guided Prose)";
-            notes.Add(layoutPlan.FromCache
-                ? "Reused learned prose layout (0 tokens)."
-                : $"AI Layout Analyzer detected prose: {layoutPlan.Notes}");
-        }
-        else if (layoutPlan is { Success: true, Zones.Count: >= 2 } && TryExtractMultiToolZones(page, streamWords, layoutPlan, out var multiText, out var multiRows, out var toolsSummary))
-        {
-            int multiWords = CountWords(multiText);
-            double coverage = multiWords / (double)streamWordCount;
-            if (coverage >= 0.78)
-            {
-                alignedText = multiText;
-                tableRows = multiRows;
-                modeLabel = $"Multi-Tool ({toolsSummary})";
-                notes.Add(layoutPlan.FromCache
-                    ? $"Reused learned {layoutPlan.Zones.Count}-zone plan ({Math.Min(100, (int)Math.Round(coverage * 100))}% coverage)."
-                    : $"AI-guided {layoutPlan.Zones.Count}-zone multi-tool extraction ({Math.Min(100, (int)Math.Round(coverage * 100))}% coverage).");
-            }
-            else
-            {
-                (alignedText, tableRows, modeLabel) = RunLocalMultiToolCrossCheck(page, streamWords, pageRotation, layoutPlan, notes);
-            }
-        }
-        else
-        {
-            (alignedText, tableRows, modeLabel) = RunLocalMultiToolCrossCheck(page, streamWords, pageRotation, layoutPlan, notes);
-        }
+        var (alignedText, tableRows, modeLabel) = RunLocalMultiToolCrossCheck(page, streamWords, pageRotation, notes);
 
         string finalText = alignedText;
         string? readingOrderText = null;
 
-        // If aligned text is empty, fall back to NearestNeighbour Docstrum reading order
+        // Fall back to PdfPig reading order if aligned text came back empty
         if (string.IsNullOrWhiteSpace(finalText))
         {
             var nnWords = NearestNeighbourWordExtractor.Instance.GetWords(filteredLetters);
@@ -714,7 +778,6 @@ public class PdfExtractionService : IPdfExtractionService
         }
 
         var wordCount = CountWords(finalText);
-
         if (pageRotation != 0) notes.Add($"Vector page rotated {pageRotation:0}°; coordinates normalized.");
 
         return new PdfPageContent
@@ -734,33 +797,78 @@ public class PdfExtractionService : IPdfExtractionService
         Page page,
         List<WordBox> streamWords,
         double pageRotation,
-        PageLayoutPlan? layoutPlan,
         List<string> notes)
     {
         int streamWordCount = Math.Max(1, streamWords.Count);
-        double? forcedSplitX = layoutPlan is { Success: true, SplitXPct: not null }
-            ? page.Width * layoutPlan.SplitXPct.Value
-            : null;
 
-        if (TryExtractDrawnGridTable(page, streamWords, out var gridText, out var gridRows))
+        if (PdfGridExtractor.TryExtractGridTable(page, page.Letters, out var gridText, out var gridRows, out _))
         {
+            // Keep non-banner words outside the bordered table (e.g. notes or titles)
+            PdfPigStrikethroughService.ExtractGridLineCandidates(page, page.Letters, out var gridRowLines, out var gridColLines, out _);
+            if (gridRowLines.Count >= 4 && gridColLines.Count >= 3)
+            {
+                double tTop = gridRowLines[0] + 2.0;
+                double tBot = gridRowLines[^1] - 2.0;
+                double tLeft = gridColLines[0] - 2.0;
+                double tRight = gridColLines[^1] + 2.0;
+
+                var outsideWords = streamWords.Where(w =>
+                {
+                    double cy = (w.Bottom + w.Top) / 2.0;
+                    double cx = (w.Left + w.Right) / 2.0;
+                    return cy > tTop || cy < tBot || cx < tLeft || cx > tRight;
+                }).ToList();
+
+                if (outsideWords.Count >= 3)
+                {
+                    var aboveWords = outsideWords.Where(w => (w.Bottom + w.Top) / 2.0 > tTop).ToList();
+                    var belowWords = outsideWords.Where(w => (w.Bottom + w.Top) / 2.0 <= tTop).ToList();
+
+                    static bool IsRunningBannerRow(List<string> row)
+                    {
+                        var joined = string.Join(" ", row.Where(c => !string.IsNullOrWhiteSpace(c))).Trim();
+                        return Regex.IsMatch(joined, @"^(?:DEP\b.*\b|Page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|M\d[A-Z0-9-]{4,}.*|Metric\s+units\b.*)$", RegexOptions.IgnoreCase);
+                    }
+
+                    var aboveRows = aboveWords.Count > 0 ? ExtractColumnAlignedGrid(aboveWords).TableRows.Where(r => !IsRunningBannerRow(r)).ToList() : new();
+                    var belowRows = belowWords.Count > 0 ? ExtractColumnAlignedGrid(belowWords).TableRows.Where(r => !IsRunningBannerRow(r)).ToList() : new();
+
+                    if (aboveRows.Count > 0 || belowRows.Count > 0)
+                    {
+                        var combined = new List<List<string>>();
+                        combined.AddRange(aboveRows);
+                        combined.AddRange(gridRows);
+                        combined.AddRange(belowRows);
+
+                        int maxCols = combined.Max(r => r.Count);
+                        foreach (var r in combined)
+                        {
+                            while (r.Count < maxCols) r.Add(string.Empty);
+                        }
+
+                        gridRows = combined;
+                        gridText = BuildContentFromRows(gridRows);
+                    }
+                }
+            }
+
             int gridWords = CountWords(gridText);
             double coverage = gridWords / (double)streamWordCount;
-            if (coverage < 0.94)
+            if (coverage < 0.90)
             {
                 var (colText, colRows) = ExtractColumnAlignedGrid(streamWords);
                 if (CountWords(colText) > gridWords)
                 {
-                    notes.Add($"Cross-check: Bordered Grid covered {coverage:P0} of words; fell back to Column-Grid.");
+                    notes.Add($"Bordered grid covered {coverage:P0} of words; switched to column grid.");
                     return (colText, colRows, pageRotation != 0 ? $"Vector (Rotated {pageRotation:0}°)" : "Vector (Column-Grid Fallback)");
                 }
             }
 
-            notes.Add($"Cross-check: Bordered Grid verified ({Math.Min(100, (int)Math.Round(coverage * 100))}% word coverage).");
+            notes.Add($"Bordered grid verified ({Math.Min(100, (int)Math.Round(coverage * 100))}% word coverage).");
             return (gridText, gridRows, pageRotation != 0 ? $"Vector Grid (Rotated {pageRotation:0}°)" : "Vector (Bordered Grid)");
         }
 
-        if (TryExtractSplitZones(page, streamWords, out var zoneText, out var zoneRows, forcedSplitX))
+        if (TryExtractSplitZones(page, streamWords, out var zoneText, out var zoneRows))
         {
             int zoneWords = CountWords(zoneText);
             double coverage = zoneWords / (double)streamWordCount;
@@ -769,302 +877,18 @@ public class PdfExtractionService : IPdfExtractionService
                 var (colText, colRows) = ExtractColumnAlignedGrid(streamWords);
                 if (CountWords(colText) > zoneWords)
                 {
-                    notes.Add($"Cross-check: Multi-Zone covered {coverage:P0}; fell back to Column-Grid.");
+                    notes.Add($"Split zones covered {coverage:P0}; switched to column grid.");
                     return (colText, colRows, pageRotation != 0 ? $"Vector (Rotated {pageRotation:0}°)" : "Vector (Column-Grid Fallback)");
                 }
             }
 
-            notes.Add("Detected left/right page zones; cross-checked word coverage.");
+            notes.Add("Detected left/right page zones.");
             return (zoneText, zoneRows, pageRotation != 0 ? $"Vector Multi-Zone (Rotated {pageRotation:0}°)" : "Vector (Multi-Zone Grid)");
         }
 
         var (alignedText, tableRows) = ExtractColumnAlignedGrid(streamWords);
         var modeLabel = pageRotation != 0 ? $"Vector (Rotated {pageRotation:0}°)" : "Vector (Column-Grid)";
         return (alignedText, tableRows, modeLabel);
-    }
-
-    private static bool TryExtractMultiToolZones(
-        Page page,
-        List<WordBox> allWords,
-        PageLayoutPlan plan,
-        out string combinedText,
-        out List<List<string>> combinedRows,
-        out string toolsSummary)
-    {
-        combinedText = string.Empty;
-        combinedRows = new List<List<string>>();
-        toolsSummary = string.Empty;
-
-        // If page has a single bordered table or full-width vertically stacked zones (width >= 70%),
-        // do not split the page into fragmented zones which slice table headers from data rows.
-        if (TryExtractDrawnGridTable(page, allWords, out var wholeGridText, out var wholeGridRows))
-        {
-            if (CountWords(wholeGridText) >= allWords.Count * 0.85)
-            {
-                return false;
-            }
-        }
-
-        bool hasFullWidthStackedZones = plan.Zones.Count >= 2 &&
-            plan.Zones.All(z => (z.XRightPct - z.XLeftPct) >= 0.70);
-        if (hasFullWidthStackedZones)
-        {
-            return false;
-        }
-
-        var claimed = new HashSet<WordBox>();
-        var usedTools = new List<string>();
-        var sb = new StringBuilder();
-
-        var orderedZones = plan.Zones
-            .OrderBy(z => z.YTopPct)
-            .ThenBy(z => z.XLeftPct)
-            .ToList();
-
-        foreach (var zone in orderedZones)
-        {
-            double xMin = page.Width * zone.XLeftPct - 4.0;
-            double xMax = page.Width * zone.XRightPct + 4.0;
-            double yTop = page.Height * (1.0 - zone.YTopPct) + 4.0;
-            double yBot = page.Height * (1.0 - zone.YBottomPct) - 4.0;
-
-            var zoneWords = allWords
-                .Where(w => !claimed.Contains(w))
-                .Where(w =>
-                {
-                    double cx = (w.Left + w.Right) / 2.0;
-                    double cy = (w.Bottom + w.Top) / 2.0;
-                    return cx >= xMin && cx <= xMax && cy >= yBot && cy <= yTop;
-                })
-                .ToList();
-
-            if (zoneWords.Count == 0) continue;
-            foreach (var w in zoneWords) claimed.Add(w);
-
-            string zoneText;
-            List<List<string>> zoneRows;
-            string toolLabel;
-
-            if (zone.Tool == "bordered" && TryExtractDrawnGridTable(page, zoneWords, out var bText, out var bRows))
-            {
-                zoneText = bText;
-                zoneRows = bRows;
-                toolLabel = "Bordered";
-            }
-            else if (zone.Tool == "prose")
-            {
-                (zoneText, zoneRows) = ExtractProseRows(zoneWords);
-                toolLabel = "Prose";
-            }
-            else
-            {
-                (zoneText, zoneRows) = ExtractColumnAlignedGrid(zoneWords);
-                toolLabel = "Column-Grid";
-            }
-
-            if (zoneRows.Count == 0) continue;
-            if (!usedTools.Contains(toolLabel)) usedTools.Add(toolLabel);
-
-            combinedRows.Add(new List<string> { $"[{zone.Name} - {toolLabel}]" });
-            combinedRows.AddRange(zoneRows);
-            sb.AppendLine($"[{zone.Name} - {toolLabel}]");
-            sb.AppendLine(zoneText);
-            sb.AppendLine();
-        }
-
-        var unclaimed = allWords.Where(w => !claimed.Contains(w)).ToList();
-        if (unclaimed.Count >= 5)
-        {
-            var (extraText, extraRows) = ExtractColumnAlignedGrid(unclaimed);
-            if (extraRows.Count > 0)
-            {
-                combinedRows.Add(new List<string> { "[Additional Text - Column-Grid]" });
-                combinedRows.AddRange(extraRows);
-                sb.AppendLine("[Additional Text - Column-Grid]");
-                sb.AppendLine(extraText);
-            }
-        }
-
-        if (combinedRows.Count == 0) return false;
-
-        int maxCols = combinedRows.Max(r => r.Count);
-        foreach (var row in combinedRows)
-        {
-            while (row.Count < maxCols) row.Add(string.Empty);
-        }
-
-        toolsSummary = string.Join(" + ", usedTools);
-        combinedText = sb.ToString().Trim();
-        return true;
-    }
-
-    private static (string Text, List<List<string>> Rows) ExtractProseRows(List<WordBox> words)
-    {
-        if (words.Count == 0) return (string.Empty, new List<List<string>>());
-
-        var heights = words.Select(w => w.Height).Where(h => h > 0).OrderBy(h => h).ToList();
-        double medianHeight = heights.Count > 0 ? heights[heights.Count / 2] : 9.0;
-        double yTol = Math.Clamp(medianHeight * 0.45, 1.5, 4.0);
-
-        var lines = new List<List<WordBox>>();
-        foreach (var w in words.OrderByDescending(w => (w.Bottom + w.Top) / 2.0))
-        {
-            double cy = (w.Bottom + w.Top) / 2.0;
-            var row = lines.FirstOrDefault(r => Math.Abs(((r[0].Bottom + r[0].Top) / 2.0) - cy) <= yTol);
-            if (row != null) row.Add(w);
-            else lines.Add(new List<WordBox> { w });
-        }
-
-        var rows = new List<List<string>>();
-        var sb = new StringBuilder();
-        foreach (var line in lines)
-        {
-            var text = NormalizeSpaces(string.Join(" ", line.OrderBy(w => w.Left).Select(w => w.Text)));
-            if (string.IsNullOrWhiteSpace(text)) continue;
-            rows.Add(new List<string> { text });
-            sb.AppendLine(text);
-        }
-        return (sb.ToString().Trim(), rows);
-    }
-
-    /// <summary>
-    /// Inspects both top-level PdfPath rectangles and individual PdfSubpath rectangles
-    /// to detect drawn horizontal/vertical table borders even inside compound grid paths.
-    /// </summary>
-    private static bool TryExtractDrawnGridTable(
-        Page page,
-        List<WordBox> words,
-        out string alignedText,
-        out List<List<string>> tableRows)
-    {
-        return PdfGridExtractor.TryExtractGridTable(page, page.Letters, out alignedText, out tableRows, out _);
-    }
-
-    private static List<List<string>> MapBandWordsToTableColumns(List<WordBox> bandWords, List<double> colLines)
-    {
-        var result = new List<List<string>>();
-        int numCols = colLines.Count - 1;
-        if (bandWords.Count == 0 || numCols <= 0) return result;
-
-        var heights = bandWords.Select(w => w.Height).Where(h => h > 0).OrderBy(h => h).ToList();
-        double medianHeight = heights.Count > 0 ? heights[heights.Count / 2] : 8.0;
-        double yTolerance = Math.Clamp(medianHeight * 0.40, 1.2, 3.0);
-
-        var rawRows = new List<List<WordBox>>();
-        foreach (var word in bandWords.OrderByDescending(w => (w.Bottom + w.Top) / 2.0))
-        {
-            double wordCenterY = (word.Bottom + word.Top) / 2.0;
-            var matchingRow = rawRows.FirstOrDefault(r => Math.Abs(((r[0].Bottom + r[0].Top) / 2.0) - wordCenterY) <= yTolerance);
-            if (matchingRow != null) matchingRow.Add(word);
-            else rawRows.Add(new List<WordBox> { word });
-        }
-
-        double maxSameCellGap = Math.Max(4.2, medianHeight * 0.62);
-
-        foreach (var row in rawRows)
-        {
-            var ordered = row.OrderBy(w => w.Left).ToList();
-            var cells = Enumerable.Repeat(string.Empty, numCols).ToList();
-
-            var tokens = new List<CellToken>();
-            var currentText = new StringBuilder(ordered[0].Text);
-            double cellLeft = ordered[0].Left;
-            double cellRight = ordered[0].Right;
-
-            for (int i = 1; i < ordered.Count; i++)
-            {
-                var prev = ordered[i - 1];
-                var curr = ordered[i];
-                double gap = curr.Left - prev.Right;
-
-                bool isPunctToken = curr.Text.Length <= 2 && curr.Text.All(ch => ",.;:'\"-°()[]{}".Contains(ch));
-                double allowedGap = isPunctToken ? maxSameCellGap * 1.5 : maxSameCellGap;
-
-                double prevAvgCharW = Math.Max(2.5, prev.Width / Math.Max(1, prev.Text.Replace("~~", "").Length));
-                double currAvgCharW = Math.Max(2.5, curr.Width / Math.Max(1, curr.Text.Replace("~~", "").Length));
-                double avgCharW = (prevAvgCharW + currAvgCharW) / 2.0;
-
-                if (gap >= -1.5 && gap <= allowedGap)
-                {
-                    bool noSpaceBefore = ",.;:'\"°".Contains(curr.Text) ||
-                                         (currentText.Length > 0 && currentText[^1] == '-') ||
-                                         (gap < 0.35 * avgCharW && gap >= -avgCharW * 0.3);
-                    if (noSpaceBefore)
-                    {
-                        currentText.Append(curr.Text);
-                    }
-                    else
-                    {
-                        currentText.Append(' ').Append(curr.Text);
-                    }
-                    cellRight = Math.Max(cellRight, curr.Right);
-                }
-                else
-                {
-                    tokens.Add(new CellToken(cellLeft, cellRight, (cellLeft + cellRight) / 2.0, NormalizeSpaces(currentText.ToString())));
-                    currentText.Clear();
-                    currentText.Append(curr.Text);
-                    cellLeft = curr.Left;
-                    cellRight = curr.Right;
-                }
-            }
-            tokens.Add(new CellToken(cellLeft, cellRight, (cellLeft + cellRight) / 2.0, NormalizeSpaces(currentText.ToString())));
-
-            foreach (var token in tokens)
-            {
-                int colIdx = numCols - 1;
-                if (token.Left <= colLines[0])
-                {
-                    colIdx = 0;
-                }
-                else
-                {
-                    for (int c = 0; c < numCols; c++)
-                    {
-                        if (token.Left >= colLines[c] - 2.0 && token.Left < colLines[c + 1])
-                        {
-                            colIdx = c;
-                            break;
-                        }
-                    }
-                }
-
-                cells[colIdx] = string.IsNullOrEmpty(cells[colIdx])
-                    ? token.Text
-                    : NormalizeSpaces($"{cells[colIdx]} {token.Text}");
-            }
-
-            if (cells.Any(s => !string.IsNullOrWhiteSpace(s)))
-            {
-                result.Add(cells);
-            }
-        }
-
-        return result;
-    }
-
-    private static string FormatCellWordsTopToBottom(List<WordBox> cellWords)
-    {
-        if (cellWords.Count == 0) return string.Empty;
-
-        var heights = cellWords.Select(w => w.Height).Where(h => h > 0).OrderBy(h => h).ToList();
-        double medianH = heights.Count > 0 ? heights[heights.Count / 2] : 6.0;
-        double lineTol = Math.Clamp(medianH * 0.45, 1.2, 3.5);
-
-        var lines = new List<List<WordBox>>();
-        foreach (var w in cellWords.OrderByDescending(w => (w.Bottom + w.Top) / 2.0))
-        {
-            double wCenterY = (w.Bottom + w.Top) / 2.0;
-            var row = lines.FirstOrDefault(r => Math.Abs(((r[0].Bottom + r[0].Top) / 2.0) - wCenterY) <= lineTol);
-            if (row != null) row.Add(w);
-            else lines.Add(new List<WordBox> { w });
-        }
-
-        var lineTexts = lines.Select(line =>
-            NormalizeSpaces(string.Join(" ", line.OrderBy(w => w.Left).Select(w => w.Text))));
-
-        var combined = NormalizeSpaces(string.Join(" ", lineTexts));
-        return PdfGridExtractor.MergeAdjacentStruckMarkdown(combined);
     }
 
     private static List<double> ClusterCoordinates(List<double> coords, double tolerance)
@@ -1665,7 +1489,7 @@ public class PdfExtractionService : IPdfExtractionService
             }
 
             string joined = string.Join(" ", rows[i]).Trim();
-            bool isFooter = Regex.IsMatch(joined, @"Rev\s*\d|^\d+\s+of\s+\d+$", RegexOptions.IgnoreCase);
+            bool isFooter = Regex.IsMatch(joined, @"^(?:Page\s+)?\d+\s+of\s+\d+$|^M\d[A-Z0-9-]{4,}.*Rev\s*\d|^Metric\s+units\b", RegexOptions.IgnoreCase);
             bool isHeaderBand = i < firstNumIdx && (rowYs[i] - firstNumY) > medianRowGap * 0.85;
             bool isTailBand = i > lastNumIdx && ((lastNumY - rowYs[i]) > medianRowGap * 0.85 || isFooter);
 
@@ -1702,7 +1526,7 @@ public class PdfExtractionService : IPdfExtractionService
         for (int i = lastNumIdx + 1; i < rows.Count; i++)
         {
             string joined = string.Join(" ", rows[i]).Trim();
-            bool isFooter = Regex.IsMatch(joined, @"Rev\s*\d|^\d+\s+of\s+\d+$|^Page\s+\d+\s+of\s+\d+$|^M\d[A-Z0-9-]{4,}|^Metric\s+units\b", RegexOptions.IgnoreCase);
+            bool isFooter = Regex.IsMatch(joined, @"^(?:Page\s+)?\d+\s+of\s+\d+$|^M\d[A-Z0-9-]{4,}.*Rev\s*\d|^Metric\s+units\b", RegexOptions.IgnoreCase);
             if (!isFooter && (lastNumY - rowYs[i]) > medianRowGap * 0.85)
             {
                 result.Add(rows[i]);

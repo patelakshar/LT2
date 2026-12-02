@@ -3,10 +3,7 @@ using UglyToad.PdfPig.Graphics.Colors;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// High-precision PDF grid, strikethrough, and multi-row header extraction engine.
-/// Delegates to PdfPigStrikethroughService and PdfPigGridExtractor.
-/// </summary>
+// Helper facade over PdfPigStrikethroughService and PdfPigGridExtractor.
 public static class PdfGridExtractor
 {
     public sealed record StrikeSegment(double Left, double Right, double CenterY, double Height, string ColorHex, bool IsAnnotation = false);

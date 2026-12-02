@@ -23,15 +23,26 @@ public class OcrService : IOcrService
     private readonly float _minAcceptableConfidence;
     private readonly ILogger<OcrService> _logger;
 
+    private static readonly string[] FallbackTessDataDirs =
+    {
+        "/opt/homebrew/share/tessdata",
+        "/usr/local/share/tessdata",
+        "/usr/share/tesseract-ocr/5/tessdata",
+        "/usr/share/tesseract-ocr/4.00/tessdata",
+        "/usr/share/tessdata"
+    };
+
     public OcrService(IConfiguration configuration, IWebHostEnvironment env, ILogger<OcrService> logger)
     {
         var configuredPath = configuration["Ocr:TessDataPath"] ?? "tessdata";
-        _tessDataPath = Path.IsPathRooted(configuredPath)
+        var primaryPath = Path.IsPathRooted(configuredPath)
             ? configuredPath
             : Path.Combine(env.ContentRootPath, configuredPath);
 
         _primaryLanguage = configuration["Ocr:Language"] ?? "eng";
         _additionalLanguages = configuration.GetSection("Ocr:AdditionalLanguages").Get<List<string>>() ?? new List<string>();
+
+        _tessDataPath = ResolveTessDataPath(primaryPath, _primaryLanguage);
         _dpi = Math.Clamp(configuration.GetValue<int?>("Ocr:Dpi") ?? 300, 150, 600);
         _fallbackDpi = Math.Clamp(configuration.GetValue<int?>("Ocr:FallbackDpi") ?? 400, _dpi, 600);
         _enablePreprocessing = configuration.GetValue<bool?>("Ocr:EnablePreprocessing") ?? true;
@@ -154,6 +165,7 @@ public class OcrService : IOcrService
 #pragma warning restore CA1416
 
         using var engine = new TesseractEngine(_tessDataPath, language, EngineMode.Default);
+        engine.SetVariable("preserve_interword_spaces", "1");
 
         // Evaluate 0° first (preprocessed)
         var bestCandidate = EvaluateBitmapWithModes(rawBitmap, engine, 0, cancellationToken);
@@ -205,7 +217,10 @@ public class OcrService : IOcrService
             try
             {
                 using var page = engine.Process(pix, psm);
-                var text = page.GetText()?.Trim() ?? string.Empty;
+                var plainText = page.GetText()?.Trim() ?? string.Empty;
+                var tsvText = page.GetTsvText(0);
+                var structuredText = ReconstructTsvWithStrikethrough(tsvText, processedImage);
+                var text = ChooseRicherOcrText(structuredText, plainText);
                 var confidence = page.GetMeanConfidence();
 
                 if (fallbackText == null && !string.IsNullOrWhiteSpace(text))
@@ -238,19 +253,185 @@ public class OcrService : IOcrService
         return best ?? new OcrResult(false, string.Empty, "No text recognized by OCR.");
     }
 
+    private static string ResolveTessDataPath(string primaryPath, string primaryLanguage)
+    {
+        var primaryLangFile = primaryLanguage.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).FirstOrDefault() ?? "eng";
+        if (Directory.Exists(primaryPath) && File.Exists(Path.Combine(primaryPath, $"{primaryLangFile}.traineddata")))
+        {
+            return primaryPath;
+        }
+
+        foreach (var candidate in FallbackTessDataDirs)
+        {
+            if (Directory.Exists(candidate) && File.Exists(Path.Combine(candidate, $"{primaryLangFile}.traineddata")))
+            {
+                return candidate;
+            }
+        }
+
+        return primaryPath;
+    }
+
+    private static string ChooseRicherOcrText(string structuredTsvText, string plainText)
+    {
+        if (string.IsNullOrWhiteSpace(structuredTsvText)) return plainText;
+        if (string.IsNullOrWhiteSpace(plainText)) return structuredTsvText;
+
+        int tsvNonWs = structuredTsvText.Replace("~~", "").Count(c => !char.IsWhiteSpace(c));
+        int plainNonWs = plainText.Count(c => !char.IsWhiteSpace(c));
+        // Prefer TSV reconstruction unless plainText recovered significantly more characters
+        return tsvNonWs >= plainNonWs * 0.85 ? structuredTsvText : plainText;
+    }
+
+    private sealed record OcrWordBox(int Left, int Top, int Width, int Height, string Text, bool IsStruck);
+
+    internal static string ReconstructTsvWithStrikethrough(string? tsvText, SKBitmap? bitmap)
+    {
+        if (string.IsNullOrWhiteSpace(tsvText)) return string.Empty;
+
+        var words = new List<OcrWordBox>();
+        var lines = tsvText.Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (var line in lines.Skip(1))
+        {
+            var cols = line.Split('\t');
+            if (cols.Length < 12) continue;
+            if (!int.TryParse(cols[0], out int level) || level != 5) continue;
+            var wordText = cols[11].Trim();
+            if (string.IsNullOrWhiteSpace(wordText)) continue;
+
+            if (!int.TryParse(cols[6], out int left) ||
+                !int.TryParse(cols[7], out int top) ||
+                !int.TryParse(cols[8], out int width) ||
+                !int.TryParse(cols[9], out int height))
+            {
+                continue;
+            }
+
+            bool isStruck = bitmap != null && HasHorizontalStrikethrough(bitmap, left, top, width, height, wordText);
+            words.Add(new OcrWordBox(left, top, width, height, wordText, isStruck));
+        }
+
+        if (words.Count == 0) return string.Empty;
+
+        var heights = words.Select(w => w.Height).Where(h => h > 0).OrderBy(h => h).ToList();
+        double medianH = heights.Count > 0 ? heights[heights.Count / 2] : 16.0;
+        double yTol = Math.Max(4.0, medianH * 0.55);
+
+        var rows = new List<List<OcrWordBox>>();
+        foreach (var w in words.OrderBy(w => w.Top + w.Height / 2.0).ThenBy(w => w.Left))
+        {
+            double cy = w.Top + w.Height / 2.0;
+            var row = rows.FirstOrDefault(r => Math.Abs((r[0].Top + r[0].Height / 2.0) - cy) <= yTol);
+            if (row != null) row.Add(w);
+            else rows.Add(new List<OcrWordBox> { w });
+        }
+
+        double colGapThreshold = Math.Max(14.0, medianH * 1.15);
+        var sb = new System.Text.StringBuilder();
+
+        foreach (var row in rows)
+        {
+            var ordered = row.OrderBy(w => w.Left).ToList();
+            var lineSb = new System.Text.StringBuilder();
+            bool inStruckRun = false;
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                var curr = ordered[i];
+                bool newCell = i > 0 && (curr.Left - (ordered[i - 1].Left + ordered[i - 1].Width)) >= colGapThreshold;
+
+                if (newCell && inStruckRun)
+                {
+                    lineSb.Append("~~");
+                    inStruckRun = false;
+                }
+
+                if (i > 0)
+                {
+                    lineSb.Append(newCell ? "\t" : " ");
+                }
+
+                if (curr.IsStruck && !inStruckRun)
+                {
+                    lineSb.Append("~~");
+                    inStruckRun = true;
+                }
+                else if (!curr.IsStruck && inStruckRun)
+                {
+                    lineSb.Append("~~");
+                    inStruckRun = false;
+                }
+
+                lineSb.Append(curr.Text);
+            }
+
+            if (inStruckRun) lineSb.Append("~~");
+            sb.AppendLine(lineSb.ToString());
+        }
+
+        return sb.ToString().Trim();
+    }
+
+    internal static bool HasHorizontalStrikethrough(SKBitmap bitmap, int left, int top, int width, int height, string wordText)
+    {
+        if (width < 8 || height < 6 || !wordText.Any(char.IsLetterOrDigit)) return false;
+
+        int x0 = Math.Max(0, left);
+        int x1 = Math.Min(bitmap.Width - 1, left + width - 1);
+        int spanW = x1 - x0 + 1;
+        if (spanW < 8) return false;
+
+        int yStart = Math.Max(2, top + (int)Math.Floor(height * 0.25));
+        int yEnd = Math.Min(bitmap.Height - 3, top + (int)Math.Ceiling(height * 0.75));
+        if (yEnd <= yStart) return false;
+
+        // Probe slightly beyond word edges if available to distinguish true strike lines from wide glyph bars
+        int extX0 = Math.Max(0, x0 - 2);
+        int extX1 = Math.Min(bitmap.Width - 1, x1 + 2);
+        int extW = extX1 - extX0 + 1;
+
+        static bool IsInk(SKColor c) => (0.299 * c.Red + 0.587 * c.Green + 0.114 * c.Blue) < 175.0;
+
+        for (int y = yStart; y <= yEnd; y++)
+        {
+            int inkCols = 0;
+            int gapAboveBelowCols = 0;
+            for (int x = extX0; x <= extX1; x++)
+            {
+                if (IsInk(bitmap.GetPixel(x, y)))
+                {
+                    inkCols++;
+                    if (!IsInk(bitmap.GetPixel(x, y - 2)) && !IsInk(bitmap.GetPixel(x, y + 2)))
+                    {
+                        gapAboveBelowCols++;
+                    }
+                }
+            }
+
+            double inkRatio = (double)inkCols / extW;
+            double thinStrikeRatio = (double)gapAboveBelowCols / extW;
+            if (inkRatio >= 0.88 && thinStrikeRatio >= 0.25)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool IsBetterResult(OcrResult candidate, OcrResult currentBest)
     {
         if (!candidate.Success && currentBest.Success) return false;
         if (candidate.Success && !currentBest.Success) return true;
 
-        int candChars = candidate.Text.Count(c => !char.IsWhiteSpace(c));
-        int bestChars = currentBest.Text.Count(c => !char.IsWhiteSpace(c));
+        int candChars = candidate.Text.Replace("~~", "").Count(c => !char.IsWhiteSpace(c));
+        int bestChars = currentBest.Text.Replace("~~", "").Count(c => !char.IsWhiteSpace(c));
         float candConf = candidate.Confidence ?? 0f;
         float bestConf = currentBest.Confidence ?? 0f;
 
-        // Score balances confidence and meaningful character yield
-        double candScore = candConf * Math.Log2(Math.Max(2, candChars));
-        double bestScore = bestConf * Math.Log2(Math.Max(2, bestChars));
+        // Balance confidence with sqrt(character yield) so table-wide SparseText isn't beaten by half-page Auto
+        double candScore = (0.35 + candConf) * Math.Sqrt(Math.Max(1, candChars));
+        double bestScore = (0.35 + bestConf) * Math.Sqrt(Math.Max(1, bestChars));
         return candScore > bestScore;
     }
 

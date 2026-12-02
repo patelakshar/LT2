@@ -9,9 +9,8 @@ namespace PdfSolverMvc.Services;
 public sealed class GeminiService : IGeminiService
 {
     private readonly HttpClient _httpClient;
-    private readonly string _apiKey;
-    private readonly string _model;
-    private readonly string _fallbackModel;
+    private readonly List<string> _apiKeys;
+    private readonly List<string> _models;
     private readonly bool _enabled;
     private readonly int _renderDpi;
     private readonly int _analyzerDpi;
@@ -22,7 +21,8 @@ public sealed class GeminiService : IGeminiService
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        AllowTrailingCommas = true
     };
 
     public GeminiService(
@@ -32,27 +32,24 @@ public sealed class GeminiService : IGeminiService
         ILogger<GeminiService> logger)
     {
         _httpClient = httpClient;
-        _httpClient.Timeout = TimeSpan.FromSeconds(60);
+        _httpClient.Timeout = TimeSpan.FromSeconds(90);
 
-        _apiKey = (configuration["Gemini:ApiKey"] ?? Environment.GetEnvironmentVariable("GEMINI_API_KEY") ?? string.Empty).Trim();
-        if (string.IsNullOrWhiteSpace(_apiKey))
-        {
-            _apiKey = TryReadKeyFromDevSettings(env.ContentRootPath);
-        }
-        _model = (configuration["Gemini:Model"] ?? "gemini-3.8-flash").Trim();
-        _fallbackModel = (configuration["Gemini:FallbackModel"] ?? "gemini-3.5-flash").Trim();
+        _apiKeys = LoadApiKeys(configuration, env.ContentRootPath);
+        _models = LoadModels(configuration, env.ContentRootPath);
         _enabled = configuration.GetValue<bool?>("Gemini:Enabled") ?? true;
-        _renderDpi = Math.Clamp(configuration.GetValue<int?>("Gemini:RenderDpi") ?? 200, 120, 300);
+        _renderDpi = Math.Clamp(configuration.GetValue<int?>("Gemini:RenderDpi") ?? 250, 120, 350);
         _analyzerDpi = Math.Clamp(configuration.GetValue<int?>("Gemini:AnalyzerDpi") ?? 110, 80, 160);
-        _maxOutputTokens = Math.Clamp(configuration.GetValue<int?>("Gemini:MaxOutputTokens") ?? 2048, 512, 8192);
+        _maxOutputTokens = Math.Clamp(configuration.GetValue<int?>("Gemini:MaxOutputTokens") ?? 16384, 512, 65536);
         _layoutCachePath = Path.Combine(env.ContentRootPath, "UploadedPdfs", "layout_patterns.json");
         _logger = logger;
 
-        CleanupStaleCacheFile();
+        CleanupOldCacheFile();
     }
 
-    public bool IsConfigured => _enabled && !string.IsNullOrWhiteSpace(_apiKey);
-    public string ActiveModel => _model;
+    public bool IsConfigured => _enabled && _apiKeys.Count > 0;
+    public int ConfiguredKeyCount => _enabled ? _apiKeys.Count : 0;
+    public string ActiveModel => _models[0];
+    public IReadOnlyList<string> ModelChain => _models;
 
     public async Task<PageLayoutPlan> AnalyzePageLayoutAsync(
         string pdfFilePath,
@@ -72,92 +69,61 @@ public sealed class GeminiService : IGeminiService
 
         try
         {
-            byte[] pngBytes = await Task.Run(() =>
-            {
-                using var pdfStream = File.OpenRead(pdfFilePath);
-#pragma warning disable CA1416
-                using var bitmap = Conversion.ToImage(pdfStream, page: new Index(zeroBasedPageIndex), options: new RenderOptions(Dpi: _analyzerDpi));
-#pragma warning restore CA1416
-                using var data = bitmap.Encode(SKEncodedImageFormat.Png, 80);
-                return data.ToArray();
-            }, cancellationToken);
+            byte[] pngBytes = await RenderPagePngAsync(pdfFilePath, zeroBasedPageIndex, _analyzerDpi, 80, cancellationToken);
 
             var prompt =
-                "Analyze this engineering PDF page layout. Return ONLY compact JSON: " +
+                "Look at this PDF page layout and return only JSON: " +
                 "{\"pageType\":\"bordered_table|column_matrix|multi_zone|mixed_zones|prose|scanned\"," +
                 "\"splitXPct\":null or 0..1," +
                 "\"zones\":[{\"name\":\"Header|Left Notes|Valve Table|DN Matrix|Body\",\"tool\":\"bordered|column_grid|prose|ocr\",\"xLeftPct\":0..1,\"xRightPct\":0..1,\"yTopPct\":0..1,\"yBottomPct\":0..1}]," +
-                "\"notes\":\"short 1-line summary\"}. " +
-                "Coordinates are normalized 0..1 from TOP-LEFT. Keep zones non-overlapping and minimal.";
+                "\"notes\":\"short summary\"}. " +
+                "Coordinates are 0..1 from top-left.";
 
-            var payload = new
-            {
-                contents = new[]
-                {
-                    new
-                    {
-                        parts = new object[]
-                        {
-                            new { text = prompt },
-                            new
-                            {
-                                inlineData = new
-                                {
-                                    mimeType = "image/png",
-                                    data = Convert.ToBase64String(pngBytes)
-                                }
-                            }
-                        }
-                    }
-                },
-                generationConfig = new
-                {
-                    temperature = 0.0,
-                    maxOutputTokens = 512,
-                    responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingLevel = "LOW" }
-                }
-            };
-
+            var payload = BuildPayload(prompt, pngBytes, maxTokens: 512);
             var apiResponse = await PostAndGetTextAsync(payload, $"Layout p{zeroBasedPageIndex + 1}", cancellationToken);
             if (string.IsNullOrWhiteSpace(apiResponse.Text))
             {
                 return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>(), Usage: apiResponse.Usage);
             }
 
-            var cleanedJson = StripCodeFence(apiResponse.Text);
+            var cleanedJson = ExtractJsonObject(StripCodeFence(apiResponse.Text));
             var parsed = JsonSerializer.Deserialize<LayoutPlanJson>(cleanedJson, JsonOptions);
             if (parsed == null || string.IsNullOrWhiteSpace(parsed.PageType))
             {
                 return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>(), Usage: apiResponse.Usage);
             }
 
-            var zones = (parsed.Zones ?? new List<LayoutZoneJson>())
-                .Select(z => new LayoutZonePlan(
-                    string.IsNullOrWhiteSpace(z.Name) ? "Zone" : z.Name.Trim(),
-                    NormalizeTool(z.Tool),
-                    Math.Clamp(z.XLeftPct, 0.0, 1.0),
-                    Math.Clamp(z.XRightPct <= z.XLeftPct ? 1.0 : z.XRightPct, 0.0, 1.0),
-                    Math.Clamp(z.YTopPct, 0.0, 1.0),
-                    Math.Clamp(z.YBottomPct <= z.YTopPct ? 1.0 : z.YBottomPct, 0.0, 1.0)))
-                .ToList();
+            var zones = new List<LayoutZonePlan>();
+            if (parsed.Zones != null)
+            {
+                foreach (var z in parsed.Zones)
+                {
+                    zones.Add(new LayoutZonePlan(
+                        string.IsNullOrWhiteSpace(z.Name) ? "Zone" : z.Name.Trim(),
+                        NormalizeTool(z.Tool),
+                        Math.Clamp(z.XLeftPct, 0.0, 1.0),
+                        Math.Clamp(z.XRightPct <= z.XLeftPct ? 1.0 : z.XRightPct, 0.0, 1.0),
+                        Math.Clamp(z.YTopPct, 0.0, 1.0),
+                        Math.Clamp(z.YBottomPct <= z.YTopPct ? 1.0 : z.YBottomPct, 0.0, 1.0)));
+                }
+            }
 
+            double? splitX = parsed.SplitXPct is >= 0.2 and <= 0.8 ? parsed.SplitXPct : null;
             var plan = new PageLayoutPlan(
                 true,
                 parsed.PageType.Trim().ToLowerInvariant(),
-                parsed.SplitXPct is >= 0.2 and <= 0.8 ? parsed.SplitXPct : null,
+                splitX,
                 zones,
                 parsed.Notes?.Trim(),
                 FromCache: false,
                 Usage: apiResponse.Usage);
 
             _layoutCache[layoutFingerprint] = plan with { Usage = null };
-            SaveLayoutCache();
             return plan;
         }
         catch (Exception ex)
         {
-            _logger.LogDebug(ex, "Gemini layout analysis skipped on page {Page}", zeroBasedPageIndex + 1);
+            _logger.LogDebug(ex, "Layout analysis skipped on page {Page}", zeroBasedPageIndex + 1);
             return new PageLayoutPlan(false, "unknown", null, new List<LayoutZonePlan>());
         }
     }
@@ -171,64 +137,33 @@ public sealed class GeminiService : IGeminiService
     {
         if (!IsConfigured)
         {
-            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini API is disabled or missing API key.");
+            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini API key is missing.");
         }
 
         try
         {
-            byte[] pngBytes = await Task.Run(() =>
-            {
-                using var pdfStream = File.OpenRead(pdfFilePath);
-#pragma warning disable CA1416
-                using var bitmap = Conversion.ToImage(pdfStream, page: new Index(zeroBasedPageIndex), options: new RenderOptions(Dpi: _renderDpi));
-#pragma warning restore CA1416
-                using var data = bitmap.Encode(SKEncodedImageFormat.Png, 90);
-                return data.ToArray();
-            }, cancellationToken);
+            byte[] pngBytes = await RenderPagePngAsync(pdfFilePath, zeroBasedPageIndex, _renderDpi, 90, cancellationToken);
+
+            var refSection = string.IsNullOrWhiteSpace(cleanReferenceText)
+                ? string.Empty
+                : "\n\nPDF TEXT REFERENCE (make sure none of these words, codes, or numbers are dropped; use the image for column alignment, blank cells, and cross-outs):\n" +
+                  (cleanReferenceText.Length > 12000 ? cleanReferenceText[..12000] : cleanReferenceText);
 
             var prompt =
-                "You are a senior Document Intelligence parser for engineering documents, P&IDs, and wide tables. " +
-                "Extract EVERY single row and column without dropping headers, section notes, or rightmost columns. " +
-                "Detect ALL visual, hand-drawn, and vector strikethroughs/cross-outs (any color: black, red, blue, green). " +
-                "Wrap ANY struck-through, cancelled, or superseded words/numbers in markdown strikethrough: ~~text~~. " +
-                "Never wrap standalone dashes, hyphens, or placeholder punctuation (-, --, /, .) in ~~text~~; keep placeholder dashes as plain '-'. " +
-                "Preserve blank cells as \"\" so columns stay aligned. Never invent values. " +
-                "Return ONLY valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line description\"}.";
+                "Extract every row, header, note, and column from this PDF page image without skipping any words or rightmost columns. " +
+                "Look for any struck-through or crossed-out words/rows (horizontal, diagonal, hand-drawn, black, red, blue, or green) and wrap them in ~~text~~. " +
+                "Join adjacent crossed-out words into one span like ~~PROCESS - WET SOUR SERVICE~~. " +
+                "Do not wrap standalone dashes or punctuation (-, --, /, .) in ~~...~~; keep them plain. " +
+                "Keep empty cells as \"\" so columns stay aligned, and never guess or invent values. " +
+                "Return only valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line summary\"}." +
+                refSection;
 
-            var payload = new
-            {
-                contents = new[]
-                {
-                    new
-                    {
-                        parts = new object[]
-                        {
-                            new { text = prompt },
-                            new
-                            {
-                                inlineData = new
-                                {
-                                    mimeType = "image/png",
-                                    data = Convert.ToBase64String(pngBytes)
-                                }
-                            }
-                        }
-                    }
-                },
-                generationConfig = new
-                {
-                    temperature = 0.0,
-                    maxOutputTokens = _maxOutputTokens,
-                    responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingLevel = "LOW" }
-                }
-            };
-
+            var payload = BuildPayload(prompt, pngBytes, _maxOutputTokens);
             return await SendGeminiTableRequestAsync(payload, $"Vision p{zeroBasedPageIndex + 1}", cancellationToken);
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Gemini Vision extraction failed on page {Page} ({Reason})", zeroBasedPageIndex + 1, reason);
+            _logger.LogWarning(ex, "Gemini vision failed on page {Page} ({Reason})", zeroBasedPageIndex + 1, reason);
             return new GeminiExtractionResult(false, new(), string.Empty, Error: ex.Message);
         }
     }
@@ -240,39 +175,19 @@ public sealed class GeminiService : IGeminiService
     {
         if (!IsConfigured || string.IsNullOrWhiteSpace(compactPageText))
         {
-            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini API is not configured or text is empty.");
+            return new GeminiExtractionResult(false, new(), string.Empty, Error: "Gemini API key is missing or text is empty.");
         }
 
         try
         {
-            var trimmed = compactPageText.Length > 8000 ? compactPageText[..8000] : compactPageText;
+            var trimmed = compactPageText.Length > 16000 ? compactPageText[..16000] : compactPageText;
             var prompt =
-                "Fix OCR typos and align the columns of this engineering PDF page text. " +
-                "Detect all struck-through words and wrap in ~~text~~ (never wrap standalone placeholder dashes or punctuation in ~~...~~). " +
-                "Return ONLY valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line description\"}. " +
-                "Keep all numbers, pipe classes, and units exact.\n\nTEXT:\n" + trimmed;
+                "Clean up OCR mistakes and align the table columns for this PDF text. " +
+                "Keep crossed-out text wrapped in ~~text~~ and leave standalone dashes plain. " +
+                "Keep all numbers, units, and pipe codes exact. " +
+                "Return only valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short summary\"}.\n\nTEXT:\n" + trimmed;
 
-            var payload = new
-            {
-                contents = new[]
-                {
-                    new
-                    {
-                        parts = new object[]
-                        {
-                            new { text = prompt }
-                        }
-                    }
-                },
-                generationConfig = new
-                {
-                    temperature = 0.0,
-                    maxOutputTokens = _maxOutputTokens,
-                    responseMimeType = "application/json",
-                    thinkingConfig = new { thinkingLevel = "LOW" }
-                }
-            };
-
+            var payload = BuildPayload(prompt, pngBytes: null, _maxOutputTokens);
             return await SendGeminiTableRequestAsync(payload, "TextRepair", cancellationToken);
         }
         catch (Exception ex)
@@ -280,6 +195,54 @@ public sealed class GeminiService : IGeminiService
             _logger.LogWarning(ex, "Gemini text repair failed ({Reason})", reason);
             return new GeminiExtractionResult(false, new(), string.Empty, Error: ex.Message);
         }
+    }
+
+    private static Task<byte[]> RenderPagePngAsync(
+        string pdfFilePath,
+        int zeroBasedPageIndex,
+        int dpi,
+        int quality,
+        CancellationToken cancellationToken)
+    {
+        return Task.Run(() =>
+        {
+            using var pdfStream = File.OpenRead(pdfFilePath);
+#pragma warning disable CA1416
+            using var bitmap = Conversion.ToImage(pdfStream, page: new Index(zeroBasedPageIndex), options: new RenderOptions(Dpi: dpi));
+#pragma warning restore CA1416
+            using var data = bitmap.Encode(SKEncodedImageFormat.Png, quality);
+            return data.ToArray();
+        }, cancellationToken);
+    }
+
+    private static object BuildPayload(string prompt, byte[]? pngBytes, int maxTokens)
+    {
+        object[] parts = pngBytes == null
+            ? new object[] { new { text = prompt } }
+            : new object[]
+            {
+                new { text = prompt },
+                new { inlineData = new { mimeType = "image/png", data = Convert.ToBase64String(pngBytes) } }
+            };
+
+        return new
+        {
+            contents = new[]
+            {
+                new
+                {
+                    role = "user",
+                    parts
+                }
+            },
+            generationConfig = new
+            {
+                temperature = 0.0,
+                maxOutputTokens = maxTokens,
+                responseMimeType = "application/json",
+                thinkingConfig = new { thinkingLevel = "LOW" }
+            }
+        };
     }
 
     private async Task<GeminiExtractionResult> SendGeminiTableRequestAsync(object payload, string tag, CancellationToken cancellationToken)
@@ -290,12 +253,22 @@ public sealed class GeminiService : IGeminiService
             return new GeminiExtractionResult(false, new(), string.Empty, Error: "Empty response from Gemini.", Usage: apiResponse.Usage);
         }
 
-        var cleanedJson = StripCodeFence(apiResponse.Text);
+        var cleanedJson = ExtractJsonObject(StripCodeFence(apiResponse.Text));
         var parsed = JsonSerializer.Deserialize<GeminiJsonPayload>(cleanedJson, JsonOptions);
-        var rows = parsed?.Rows?
-            .Where(r => r != null && r.Any(c => !string.IsNullOrWhiteSpace(c)))
-            .Select(r => r.Select(c => PdfPigStrikethroughService.NormalizeCellText(c ?? string.Empty)).ToList())
-            .ToList() ?? new List<List<string>>();
+
+        var rows = new List<List<string>>();
+        if (parsed?.Rows != null)
+        {
+            foreach (var rawRow in parsed.Rows)
+            {
+                if (rawRow == null) continue;
+                var cleanRow = rawRow.Select(c => PdfPigStrikethroughService.NormalizeCellText(c ?? string.Empty)).ToList();
+                if (cleanRow.Any(c => !string.IsNullOrWhiteSpace(c)))
+                {
+                    rows.Add(cleanRow);
+                }
+            }
+        }
 
         if (rows.Count == 0)
         {
@@ -333,21 +306,13 @@ public sealed class GeminiService : IGeminiService
         if (root.TryGetProperty("usageMetadata", out var usageEl))
         {
             if (usageEl.TryGetProperty("promptTokenCount", out var pEl) && pEl.TryGetInt32(out var pVal))
-            {
                 inputTokens = pVal;
-            }
             if (usageEl.TryGetProperty("candidatesTokenCount", out var cEl) && cEl.TryGetInt32(out var cVal))
-            {
                 outputTokens = cVal;
-            }
             if (usageEl.TryGetProperty("thoughtsTokenCount", out var tEl) && tEl.TryGetInt32(out var tVal))
-            {
                 thinkingTokens = tVal;
-            }
             if (usageEl.TryGetProperty("totalTokenCount", out var totEl) && totEl.TryGetInt32(out var totVal))
-            {
                 totalTokens = totVal;
-            }
         }
 
         if (totalTokens == 0 && (inputTokens > 0 || outputTokens > 0 || thinkingTokens > 0))
@@ -358,76 +323,122 @@ public sealed class GeminiService : IGeminiService
         return new GeminiTokenUsage(modelName, inputTokens, outputTokens, thinkingTokens, totalTokens);
     }
 
+    // Try 3.8 -> 3.5 -> 3 in the same order across every API key
     private async Task<(string? Text, GeminiTokenUsage? Usage)> PostAndGetTextAsync(object payload, string tag, CancellationToken cancellationToken)
     {
-        var serializedPayload = JsonSerializer.Serialize(payload);
-        var attempts = new List<(string Model, int DelayMs)>
+        if (_apiKeys.Count == 0)
         {
-            (_model, 0),
-            (_model, 900)
-        };
-        if (!string.IsNullOrWhiteSpace(_fallbackModel) && !_fallbackModel.Equals(_model, StringComparison.OrdinalIgnoreCase))
-        {
-            attempts.Add((_fallbackModel, 300));
+            throw new InvalidOperationException("No valid Gemini API key configured.");
         }
 
-        for (int i = 0; i < attempts.Count; i++)
+        var serializedPayload = JsonSerializer.Serialize(payload);
+        var errors = new List<string>();
+
+        for (int mIdx = 0; mIdx < _models.Count; mIdx++)
         {
-            var (modelName, delayMs) = attempts[i];
-            if (delayMs > 0)
+            var modelName = _models[mIdx];
+            bool hasMoreModels = mIdx < _models.Count - 1;
+            int timeoutSeconds = hasMoreModels ? 18 : 60;
+
+            for (int keyIdx = 0; keyIdx < _apiKeys.Count; keyIdx++)
             {
-                await Task.Delay(delayMs, cancellationToken);
-            }
+                var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(modelName)}:generateContent";
+                using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                attemptCts.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds));
 
-            var endpoint = $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(modelName)}:generateContent";
-            try
-            {
-                using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
-                request.Headers.Add("x-goog-api-key", _apiKey);
-                request.Content = new StringContent(serializedPayload, Encoding.UTF8, "application/json");
-
-                using var response = await _httpClient.SendAsync(request, cancellationToken);
-                var body = await response.Content.ReadAsStringAsync(cancellationToken);
-
-                if (!response.IsSuccessStatusCode)
+                try
                 {
-                    int status = (int)response.StatusCode;
-                    bool shouldFallback = status is 429 or 500 or 502 or 503 or 504 ||
-                                          (!modelName.Equals(_fallbackModel, StringComparison.OrdinalIgnoreCase) && status >= 400);
+                    using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
+                    request.Headers.Add("x-goog-api-key", _apiKeys[keyIdx]);
+                    request.Content = new StringContent(serializedPayload, Encoding.UTF8, "application/json");
 
-                    if (shouldFallback && i < attempts.Count - 1)
+                    using var response = await _httpClient.SendAsync(request, attemptCts.Token);
+                    var body = await response.Content.ReadAsStringAsync(attemptCts.Token);
+
+                    if (!response.IsSuccessStatusCode)
                     {
-                        _logger.LogWarning("Gemini {Model} returned HTTP {Status} ({Tag}); retrying/falling back.", modelName, status, tag);
+                        int status = (int)response.StatusCode;
+                        string shortErr = body.Length > 200 ? body[..200] + "..." : body;
+                        errors.Add($"Key#{keyIdx + 1} ({modelName}): HTTP {status} {shortErr}".Trim());
+                        _logger.LogWarning("Gemini {Model} Key#{KeyNumber} returned HTTP {Status} ({Tag}).", modelName, keyIdx + 1, status, tag);
                         continue;
                     }
 
-                    throw new InvalidOperationException($"Gemini API request failed with HTTP {status}: {body}");
-                }
-
-                using var doc = JsonDocument.Parse(body);
-
-                string? text = null;
-                if (doc.RootElement.TryGetProperty("candidates", out var candidates) && candidates.GetArrayLength() > 0)
-                {
-                    var cand = candidates[0];
-                    if (cand.TryGetProperty("content", out var contentEl) &&
-                        contentEl.TryGetProperty("parts", out var parts) && parts.GetArrayLength() > 0 &&
-                        parts[0].TryGetProperty("text", out var textEl))
+                    using var doc = JsonDocument.Parse(body);
+                    var (text, finishReason) = ExtractCandidateText(doc.RootElement);
+                    if (string.IsNullOrWhiteSpace(text))
                     {
-                        text = textEl.GetString();
+                        errors.Add($"Key#{keyIdx + 1} ({modelName}): empty candidate (finishReason={finishReason ?? "none"})");
+                        continue;
                     }
-                }
 
-                var usage = ParseUsageMetadata(doc.RootElement, modelName);
-                return (text, usage);
-            }
-            catch (Exception ex) when ((ex is HttpRequestException || (ex is TaskCanceledException && !cancellationToken.IsCancellationRequested)) && i < attempts.Count - 1)
-            {
-                _logger.LogWarning(ex, "Gemini {Model} timed out or failed ({Tag}); retrying/falling back.", modelName, tag);
+                    var usage = ParseUsageMetadata(doc.RootElement, modelName);
+                    return (text, usage);
+                }
+                catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+                {
+                    errors.Add($"Key#{keyIdx + 1} ({modelName}): timed out after {timeoutSeconds}s");
+                    _logger.LogWarning("Gemini {Model} Key#{KeyNumber} timed out after {Seconds}s ({Tag}).", modelName, keyIdx + 1, timeoutSeconds, tag);
+                }
+                catch (HttpRequestException ex)
+                {
+                    errors.Add($"Key#{keyIdx + 1} ({modelName}): {ex.Message}");
+                    _logger.LogWarning(ex, "Gemini {Model} Key#{KeyNumber} request error ({Tag}).", modelName, keyIdx + 1, tag);
+                }
             }
         }
 
-        return (null, null);
+        throw new InvalidOperationException($"All Gemini API attempts failed ({string.Join(" | ", errors)}).");
+    }
+
+    internal static (string? Text, string? FinishReason) ExtractCandidateText(JsonElement root)
+    {
+        if (!root.TryGetProperty("candidates", out var candidates) || candidates.GetArrayLength() == 0)
+        {
+            return (null, null);
+        }
+
+        var cand = candidates[0];
+        string? finishReason = cand.TryGetProperty("finishReason", out var frEl) && frEl.ValueKind == JsonValueKind.String
+            ? frEl.GetString()
+            : null;
+
+        if (!cand.TryGetProperty("content", out var contentEl) ||
+            !contentEl.TryGetProperty("parts", out var parts) ||
+            parts.GetArrayLength() == 0)
+        {
+            return (null, finishReason);
+        }
+
+        var nonThoughtParts = new List<string>();
+        string? fallbackText = null;
+        foreach (var part in parts.EnumerateArray())
+        {
+            if (!part.TryGetProperty("text", out var textEl) || textEl.ValueKind != JsonValueKind.String)
+                continue;
+
+            var val = textEl.GetString();
+            if (string.IsNullOrWhiteSpace(val)) continue;
+
+            fallbackText ??= val;
+            bool isThought = part.TryGetProperty("thought", out var thEl) && thEl.ValueKind == JsonValueKind.True;
+            if (!isThought)
+            {
+                nonThoughtParts.Add(val);
+            }
+        }
+
+        return (nonThoughtParts.Count > 0 ? string.Join("\n", nonThoughtParts) : fallbackText, finishReason);
+    }
+
+    private static string ExtractJsonObject(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return text;
+        int firstBrace = text.IndexOf('{');
+        int lastBrace = text.LastIndexOf('}');
+        return firstBrace >= 0 && lastBrace > firstBrace
+            ? text[firstBrace..(lastBrace + 1)]
+            : text;
     }
 
     private static string StripCodeFence(string text)
@@ -448,54 +459,154 @@ public sealed class GeminiService : IGeminiService
     private static string NormalizeTool(string? tool)
     {
         var t = (tool ?? "column_grid").Trim().ToLowerInvariant();
-        return t switch
-        {
-            "bordered" or "column_grid" or "prose" or "ocr" => t,
-            _ => "column_grid"
-        };
+        return t is "bordered" or "column_grid" or "prose" or "ocr" ? t : "column_grid";
     }
 
-    private void CleanupStaleCacheFile()
+    private void CleanupOldCacheFile()
     {
         try
         {
-            if (File.Exists(_layoutCachePath))
-            {
-                File.Delete(_layoutCachePath);
-            }
+            if (File.Exists(_layoutCachePath)) File.Delete(_layoutCachePath);
         }
         catch
         {
-            // Ignore cleanup errors
+            // Ignore cleanup issues
         }
     }
 
-    private void SaveLayoutCache()
+    internal static bool IsPlaceholderKey(string? key)
     {
-        // Keep layout cache strictly in-memory so no stale cache files accumulate on disk.
+        if (string.IsNullOrWhiteSpace(key)) return true;
+        var k = key.Trim();
+        return k.Contains("YOUR_GEMINI_API_KEY", StringComparison.OrdinalIgnoreCase) ||
+               k.Contains("YOUR_API_KEY", StringComparison.OrdinalIgnoreCase) ||
+               k.Equals("changeme", StringComparison.OrdinalIgnoreCase) ||
+               k.Equals("placeholder", StringComparison.OrdinalIgnoreCase) ||
+               k.Equals("null", StringComparison.OrdinalIgnoreCase) ||
+               (k.StartsWith('<') && k.EndsWith('>'));
     }
 
-    private static string TryReadKeyFromDevSettings(string contentRootPath)
+    internal static List<string> LoadApiKeys(IConfiguration configuration, string contentRootPath)
+    {
+        var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+
+        void AddKeys(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            foreach (var part in raw.Split(new[] { ',', ';', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!IsPlaceholderKey(part) && seen.Add(part))
+                {
+                    keys.Add(part);
+                }
+            }
+        }
+
+        ReadDevSettings(contentRootPath, addKey: AddKeys, addModel: null);
+
+        AddKeys(Environment.GetEnvironmentVariable("GEMINI_API_KEYS"));
+        AddKeys(Environment.GetEnvironmentVariable("GEMINI_API_KEY"));
+
+        foreach (var child in configuration.GetSection("Gemini:ApiKeys").GetChildren())
+            AddKeys(child.Value);
+        AddKeys(configuration["Gemini:ApiKeys"]);
+        AddKeys(configuration["Gemini:ApiKey"]);
+
+        return keys;
+    }
+
+    internal static List<string> LoadModels(IConfiguration configuration, string contentRootPath)
+    {
+        var models = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddModel(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            foreach (var part in name.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                if (!string.IsNullOrWhiteSpace(part) && seen.Add(part))
+                {
+                    models.Add(part);
+                }
+            }
+        }
+
+        // Dev settings overrides primary/fallback models when present
+        var devModels = new List<string>();
+        ReadDevSettings(contentRootPath, addKey: null, addModel: m => { if (!string.IsNullOrWhiteSpace(m)) devModels.Add(m.Trim()); });
+        foreach (var m in devModels) AddModel(m);
+
+        AddModel(configuration["Gemini:Model"]);
+        AddModel(configuration["Gemini:FallbackModel"]);
+        foreach (var child in configuration.GetSection("Gemini:FallbackModels").GetChildren())
+            AddModel(child.Value);
+        AddModel(configuration["Gemini:FallbackModels"]);
+
+        if (models.Count == 0)
+        {
+            AddModel("gemini-3.8-flash");
+            AddModel("gemini-3.5-flash");
+            AddModel("gemini-3-flash-preview");
+        }
+        else if (models.Count == 1)
+        {
+            AddModel("gemini-3.5-flash");
+            AddModel("gemini-3-flash-preview");
+        }
+        else if (!models.Any(m => m.Contains("gemini-3-flash", StringComparison.OrdinalIgnoreCase)))
+        {
+            AddModel("gemini-3-flash-preview");
+        }
+
+        return models;
+    }
+
+    private static void ReadDevSettings(string contentRootPath, Action<string?>? addKey, Action<string?>? addModel)
     {
         try
         {
             var devPath = Path.Combine(contentRootPath, "appsettings.Development.json");
-            if (!File.Exists(devPath)) return string.Empty;
+            if (!File.Exists(devPath)) return;
 
             using var doc = JsonDocument.Parse(File.ReadAllText(devPath));
-            if (doc.RootElement.TryGetProperty("Gemini", out var geminiEl) &&
-                geminiEl.TryGetProperty("ApiKey", out var keyEl) &&
-                keyEl.ValueKind == JsonValueKind.String)
+            if (!doc.RootElement.TryGetProperty("Gemini", out var geminiEl)) return;
+
+            if (addKey != null)
             {
-                return (keyEl.GetString() ?? string.Empty).Trim();
+                if (geminiEl.TryGetProperty("ApiKeys", out var keysEl) && keysEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in keysEl.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String) addKey(item.GetString());
+                    }
+                }
+                if (geminiEl.TryGetProperty("ApiKey", out var keyEl) && keyEl.ValueKind == JsonValueKind.String)
+                {
+                    addKey(keyEl.GetString());
+                }
+            }
+
+            if (addModel != null)
+            {
+                if (geminiEl.TryGetProperty("Model", out var mEl) && mEl.ValueKind == JsonValueKind.String)
+                    addModel(mEl.GetString());
+                if (geminiEl.TryGetProperty("FallbackModel", out var fbEl) && fbEl.ValueKind == JsonValueKind.String)
+                    addModel(fbEl.GetString());
+                if (geminiEl.TryGetProperty("FallbackModels", out var fbsEl) && fbsEl.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in fbsEl.EnumerateArray())
+                    {
+                        if (item.ValueKind == JsonValueKind.String) addModel(item.GetString());
+                    }
+                }
             }
         }
         catch
         {
-            // Ignore malformed or unreadable appsettings.Development.json
+            // Ignore malformed appsettings.Development.json
         }
-
-        return string.Empty;
     }
 
     private sealed class GeminiJsonPayload

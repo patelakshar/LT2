@@ -89,7 +89,6 @@ public class PdfController : Controller
         });
     }
 
-    // PAGE 1: PDF Upload
     [HttpGet]
     public IActionResult Upload()
     {
@@ -192,17 +191,22 @@ public class PdfController : Controller
 
         await CleanupStaleTempAndCacheFilesAsync(uploadFolder, cancellationToken);
 
+        if (createdIds.Count == 0)
+        {
+            var errSummary = warnings.Count > 0 ? string.Join(" ", warnings) : "No valid PDF files were uploaded.";
+            if (!string.IsNullOrWhiteSpace(jobId))
+            {
+                _progressTracker.FailJob(jobId, errSummary);
+            }
+            ModelState.AddModelError(string.Empty, errSummary);
+            model.ActiveGeminiModel = GetActiveModelName();
+            return View(model);
+        }
+
         if (!string.IsNullOrWhiteSpace(jobId))
         {
             string? redirectUrl = createdIds.Count == 1 ? Url.Action(nameof(Details), new { id = createdIds[0] }) : Url.Action(nameof(Index));
             _progressTracker.CompleteJob(jobId, redirectUrl);
-        }
-
-        if (createdIds.Count == 0)
-        {
-            ModelState.AddModelError(string.Empty, warnings.Count > 0 ? string.Join(" ", warnings) : "No valid PDF files were uploaded.");
-            model.ActiveGeminiModel = GetActiveModelName();
-            return View(model);
         }
 
         if (warnings.Count > 0)
@@ -219,7 +223,6 @@ public class PdfController : Controller
         return RedirectToAction(nameof(Index));
     }
 
-    // PAGE 2: List Information
     [HttpGet]
     public async Task<IActionResult> Index(string? searchQuery, string? filterStatus, CancellationToken cancellationToken)
     {
@@ -257,7 +260,6 @@ public class PdfController : Controller
         return View(vm);
     }
 
-    // PAGE 3: Web Page / PDF Content
     [HttpGet]
     public async Task<IActionResult> Details(int id, CancellationToken cancellationToken)
     {

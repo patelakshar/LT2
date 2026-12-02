@@ -25,6 +25,8 @@ pdfsolver.db*
 UploadedPdfs/*
 !UploadedPdfs/.gitkeep
 ExtractedImages/
+tessdata/
+*.traineddata
 TestResults/
 *.log
 *.tmp

@@ -5,11 +5,7 @@ using PdfSolverMvc.Models;
 
 namespace PdfSolverMvc.Services;
 
-/// <summary>
-/// Dedicated ExportService for RFC 4180 compliant CSV and OpenXML Excel (.xlsx) exports.
-/// Enforces strict table-boundary isolation (zero fake rows, zero injected '--- Page X ---' headers unless requested)
-/// and handles struck-through cell options cleanly.
-/// </summary>
+// Exports extracted PDF pages to CSV or OpenXML Excel (.xlsx).
 public class ExportService
 {
     private static readonly Regex StruckSpanRegex = new(@"~~(.*?)~~", RegexOptions.Compiled);
@@ -20,10 +16,6 @@ public class ExportService
         _csvExportService = csvExportService ?? new CsvExportService();
     }
 
-    /// <summary>
-    /// Exports extracted PDF pages to clean RFC 4180 CSV format.
-    /// Delegates to CsvExportService.
-    /// </summary>
     public byte[] ExportToCsv(
         List<PdfPageContent> pages,
         bool excludeStruck = false,
@@ -32,9 +24,6 @@ public class ExportService
         return _csvExportService.ExportToCsv(pages, excludeStruck, includePageHeaders);
     }
 
-    /// <summary>
-    /// Exports extracted PDF pages to OpenXML Excel (.xlsx) format.
-    /// </summary>
     public byte[] ExportToExcel(
         PdfDocumentRecord document,
         List<PdfPageContent> pages,

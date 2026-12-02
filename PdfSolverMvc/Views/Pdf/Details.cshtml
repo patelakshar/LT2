@@ -28,8 +28,7 @@
         return new Microsoft.AspNetCore.Html.HtmlString(replaced);
     }
 
-    // Single Source of Truth: build the exact normalized + strikethrough-synced CSV rows once per page
-    // so Position-Exact CSV preview, Strikethroughs tab, and exported .csv match 100%.
+    // Build normalized CSV rows once per page so preview, strikethroughs tab, and export match
     var syncedPages = Model.Pages
         .Select(p => (Page: p, Rows: CsvExportService.BuildNormalizedCsvRows(p)))
         .ToList();
@@ -150,7 +149,7 @@
                             @if (isVerified)
                             {
                                 <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
-                                    <i class="bi bi-check-circle-fill me-1"></i>100% Text Verified
+                                    <i class="bi bi-check-circle-fill me-1"></i>Verified
                                 </span>
                             }
                             else
