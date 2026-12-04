@@ -1,6 +1,5 @@
 @inject Microsoft.Extensions.Configuration.IConfiguration Configuration
 @inject PdfSolverMvc.Services.IGeminiService GeminiService
-@inject PdfSolverMvc.Services.PythonWorkerService PythonWorker
 @inject PdfSolverMvc.Services.LocalLlmVlmService LocalOllamaService
 @{
     var currentAction = ViewContext.RouteData.Values["action"]?.ToString() ?? "";
@@ -9,10 +8,9 @@
     var modelChainText = string.Join(" → ", GeminiService.ModelChain);
     var ollamaModel = LocalOllamaService.ActiveVisionModel;
     bool ollamaEnabled = LocalOllamaService.IsEnabled;
-    bool pythonReady = PythonWorker.IsAvailable;
     var topBadgeText = hasApiKey
-        ? (ollamaEnabled ? "Gemini + Ollama Ready" : "Local + Gemini Ready")
-        : (ollamaEnabled ? "Local + Ollama Ready" : "Local Mode");
+        ? (ollamaEnabled ? "Gemini + Ollama Ready" : "PdfPig + PaddleOCR + Gemini")
+        : (ollamaEnabled ? "PdfPig + PaddleOCR + Ollama" : "Local (PdfPig + PaddleOCR)");
 }
 <!DOCTYPE html>
 <html lang="en">
@@ -112,14 +110,8 @@
                         <code class="text-dark fw-semibold">@modelChainText</code>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Python (PyMuPDF + pdfplumber + RapidOCR)</span>
-                        <span class="badge @(pythonReady ? "bg-success" : "bg-warning text-dark")">
-                            @(pythonReady ? "Ready (.venv)" : "Not Configured")
-                        </span>
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">PaddleOCR (English V5 + SLANet)</span>
-                        <span class="badge bg-success">Built-In Offline Fallback</span>
+                        <span class="text-muted fw-semibold">Local Engines</span>
+                        <span class="badge bg-success">PdfPig + PaddleOCR (OpenCV internal)</span>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom gap-2">
                         <div>
@@ -141,7 +133,7 @@
                         </div>
                     </div>
                     <div class="pt-3 text-muted">
-                        Vector PDFs extract locally first via <strong>PdfPig + Python + OpenCV</strong> (0 AI tokens in Hybrid mode), while scanned or complex image pages fall back offline to <strong>img2table + RapidOCR</strong> and built-in <strong>Sdcb.PaddleOCR (SLANet)</strong>. Cloud <strong>Gemini</strong> handles remaining edge cases when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
+                        Digital PDFs extract locally via <strong>PdfPig</strong> and scanned pages via built-in offline <strong>PaddleOCR</strong> (0 AI tokens). Cloud <strong>Gemini</strong> handles complex pages when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
                     </div>
                 </div>
                 <div class="modal-footer border-top-0">

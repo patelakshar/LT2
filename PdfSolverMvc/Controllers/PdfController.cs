@@ -54,8 +54,8 @@ public class PdfController : Controller
         }
         var ollamaModel = _localLlmVlmService?.ActiveVisionModel ?? (_configuration["Ollama:VisionModel"] ?? "qwen2.5vl:3b");
         return (_localLlmVlmService?.IsEnabled ?? false)
-            ? $"Python + Ollama ({ollamaModel})"
-            : "Local Deterministic";
+            ? $"Ollama ({ollamaModel})"
+            : "PdfPig + PaddleOCR";
     }
 
     private string GetUploadFolder()

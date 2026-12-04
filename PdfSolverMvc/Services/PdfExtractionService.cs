@@ -20,7 +20,6 @@ public class PdfExtractionService : IPdfExtractionService
     private readonly IGeminiService? _geminiService;
     private readonly IPaddleLocalService? _paddleLocalService;
     private readonly OpenCvVerificationService _openCvService;
-    private readonly PythonWorkerService _pythonWorkerService;
     private readonly LocalLlmVlmService? _localLlmVlmService;
     private readonly ILogger<PdfExtractionService> _logger;
     private readonly ExtractionProgressTracker? _progressTracker;
@@ -31,14 +30,12 @@ public class PdfExtractionService : IPdfExtractionService
         ExtractionProgressTracker? progressTracker = null,
         IPaddleLocalService? paddleLocalService = null,
         OpenCvVerificationService? openCvService = null,
-        PythonWorkerService? pythonWorkerService = null,
         LocalLlmVlmService? localLlmVlmService = null)
     {
         _geminiService = geminiService;
         _progressTracker = progressTracker;
         _paddleLocalService = paddleLocalService;
         _openCvService = openCvService ?? new OpenCvVerificationService();
-        _pythonWorkerService = pythonWorkerService ?? new PythonWorkerService();
         _localLlmVlmService = localLlmVlmService;
         _logger = logger;
     }
@@ -74,7 +71,6 @@ public class PdfExtractionService : IPdfExtractionService
         var notes = new List<string>();
         int vectorPages = 0;
         int paddlePages = 0;
-        int rapidOcrPages = 0;
         int scannedPages = 0;
         int aiCallsMade = 0;
         int totalInputTokens = 0;
@@ -158,42 +154,20 @@ public class PdfExtractionService : IPdfExtractionService
                 var strikeLines = CollectAllStrikeLines(page);
                 var extraStrikeSegments = new List<PdfPigStrikethroughService.StrikeSegment>();
 
-                OpenCvVerificationService.OpenCvPageAnalysis? cvAnalysis = null;
-                PythonWorkerService.PythonPageAudit? pythonAudit = null;
-                if (mode != ExtractionMode.FullAi)
+                if (mode != ExtractionMode.FullAi && page.Letters.Count > 0)
                 {
-                    if (page.Letters.Count > 0)
-                    {
-                        var cvOverlayPath = !string.IsNullOrWhiteSpace(imageOutputDirectory)
-                            ? Path.Combine(imageOutputDirectory, $"page{page.Number}_cv_audit.png")
-                            : null;
-                        cvAnalysis = _openCvService.AnalyzePdfPage(
-                            pdfFilePath,
-                            page.Number - 1,
-                            page.Width,
-                            page.Height,
-                            pageRotation,
-                            cvOverlayPath);
+                    var cvAnalysis = _openCvService.AnalyzePdfPage(
+                        pdfFilePath,
+                        page.Number - 1,
+                        page.Width,
+                        page.Height,
+                        pageRotation,
+                        auditOverlayOutputPath: null);
 
-                        if (cvAnalysis.Success && cvAnalysis.ColoredStrikeSegments.Count > 0)
-                        {
-                            MergeOpenCvStrikeLines(strikeLines, cvAnalysis.ColoredStrikeSegments);
-                            extraStrikeSegments.AddRange(cvAnalysis.ColoredStrikeSegments);
-                        }
-                    }
-
-                    if (_pythonWorkerService.IsAvailable)
+                    if (cvAnalysis.Success && cvAnalysis.ColoredStrikeSegments.Count > 0)
                     {
-                        pythonAudit = await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken);
-                        if (pythonAudit.Available && pythonAudit.Strikes.Count > 0 && page.Letters.Count > 0)
-                        {
-                            var pyMidStrikes = FilterPythonMidbandStrikes(pythonAudit.Strikes, page.Letters);
-                            if (pyMidStrikes.Count > 0)
-                            {
-                                MergeOpenCvStrikeLines(strikeLines, pyMidStrikes);
-                                extraStrikeSegments.AddRange(pyMidStrikes);
-                            }
-                        }
+                        MergeOpenCvStrikeLines(strikeLines, cvAnalysis.ColoredStrikeSegments);
+                        extraStrikeSegments.AddRange(cvAnalysis.ColoredStrikeSegments);
                     }
                 }
 
@@ -305,148 +279,59 @@ public class PdfExtractionService : IPdfExtractionService
                     double pageArea = Math.Max(1.0, page.Width * page.Height);
                     bool hasLargeImage = extractedImages.Any(img => (img.BoundsWidth * img.BoundsHeight) / pageArea >= 0.30);
 
-                    if (garbledVector || (hasLargeImage && pageContent.WordCount < 60))
+                    if ((garbledVector || (hasLargeImage && pageContent.WordCount < 60)) && _paddleLocalService != null)
                     {
-                        PythonWorkerService.PythonPageAudit? pyOcrRes = _pythonWorkerService.IsAvailable
-                            ? await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true, includeOcrTables: true)
-                            : null;
-                        if (pyOcrRes is { Available: true, OcrRows.Count: > 0 } && !string.IsNullOrWhiteSpace(pyOcrRes.OcrText) &&
-                            (garbledVector || CountWords(pyOcrRes.OcrText) > pageContent.WordCount * 1.25))
+                        var paddleRes = await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken);
+                        if (paddleRes.Success && (garbledVector || CountWords(paddleRes.Text) > pageContent.WordCount * 1.25))
                         {
-                            var ocrContentText = BuildContentFromRows(pyOcrRes.OcrRows);
                             if (garbledVector || pageContent.WordCount < 25)
                             {
                                 pageContent = new PdfPageContent
                                 {
                                     PageNumber = page.Number,
-                                    ExtractionType = "OCR (img2table + RapidOCR)",
-                                    WordCount = CountWords(ocrContentText),
-                                    Content = ocrContentText,
-                                    TableRows = pyOcrRes.OcrRows,
+                                    ExtractionType = paddleRes.ExtractionType,
+                                    WordCount = CountWords(paddleRes.Text),
+                                    Content = paddleRes.Text,
+                                    TableRows = paddleRes.TableRows,
                                     RotationDegrees = pageRotation,
-                                    ExtractionNotes = $"Recovered {pyOcrRes.OcrRows.Count} rows offline via img2table + RapidOCR (ONNX CPU)."
+                                    ExtractionNotes = paddleRes.Message
                                 };
                                 vectorPages--;
+                                paddlePages++;
                             }
                             else
                             {
-                                pageContent.ExtractionType = "Hybrid (PdfPig + RapidOCR)";
-                                pageContent.Content = $"{pageContent.Content}\n\n--- OCR (img2table + RapidOCR) ---\n{ocrContentText}".Trim();
-                                pageContent.TableRows.Add(new List<string> { "[OCR (img2table + RapidOCR)]" });
-                                pageContent.TableRows.AddRange(pyOcrRes.OcrRows);
+                                pageContent.ExtractionType = "Hybrid (PdfPig + PaddleOCR)";
+                                pageContent.Content = $"{pageContent.Content}\n\n--- {paddleRes.ExtractionType} ---\n{paddleRes.Text}".Trim();
+                                pageContent.TableRows.Add(new List<string> { $"[{paddleRes.ExtractionType}]" });
+                                pageContent.TableRows.AddRange(paddleRes.TableRows);
                                 pageContent.WordCount = CountWords(pageContent.Content);
-                                pageContent.ExtractionNotes = $"Merged {pyOcrRes.OcrRows.Count} OCR rows offline via img2table + RapidOCR.";
-                            }
-                            rapidOcrPages++;
-                        }
-                        else if (_paddleLocalService != null)
-                        {
-                            var paddleRes = await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken);
-                            if (paddleRes.Success && (garbledVector || CountWords(paddleRes.Text) > pageContent.WordCount * 1.25))
-                            {
-                                if (garbledVector || pageContent.WordCount < 25)
-                                {
-                                    pageContent = new PdfPageContent
-                                    {
-                                        PageNumber = page.Number,
-                                        ExtractionType = paddleRes.ExtractionType,
-                                        WordCount = CountWords(paddleRes.Text),
-                                        Content = paddleRes.Text,
-                                        TableRows = paddleRes.TableRows,
-                                        RotationDegrees = pageRotation,
-                                        ExtractionNotes = paddleRes.Message
-                                    };
-                                    vectorPages--;
-                                    paddlePages++;
-                                }
-                                else
-                                {
-                                    pageContent.ExtractionType = "Hybrid (PdfPig + PaddleOCR)";
-                                    pageContent.Content = $"{pageContent.Content}\n\n--- {paddleRes.ExtractionType} ---\n{paddleRes.Text}".Trim();
-                                    pageContent.TableRows.Add(new List<string> { $"[{paddleRes.ExtractionType}]" });
-                                    pageContent.TableRows.AddRange(paddleRes.TableRows);
-                                    pageContent.WordCount = CountWords(pageContent.Content);
-                                    pageContent.ExtractionNotes = paddleRes.Message;
-                                    paddlePages++;
-                                }
+                                pageContent.ExtractionNotes = paddleRes.Message;
+                                paddlePages++;
                             }
                         }
                     }
                 }
                 else
                 {
-                    // On scanned pages, run fast CPU ONNX (img2table + RapidOCR, ~3-5s) first;
-                    // if unavailable or sparse (< 8 words), automatically cross-check with built-in Sdcb.PaddleOCR (English V5 + SLANet).
-                    PythonWorkerService.PythonPageAudit? pyOcr = _pythonWorkerService.IsAvailable
-                        ? await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true, includeOcrTables: true)
+                    // On scanned pages, run built-in offline Sdcb.PaddleOCR (English V5 + SLANet).
+                    var paddleRes = _paddleLocalService != null
+                        ? await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken)
                         : null;
-                    int pyOcrWordCount = pyOcr is { Available: true, OcrRows.Count: > 0 } && !string.IsNullOrWhiteSpace(pyOcr.OcrText)
-                        ? CountWords(pyOcr.OcrText)
-                        : 0;
 
-                    PaddlePageExtractionResult? paddleRes = null;
-                    if ((pyOcrWordCount < 8) && _paddleLocalService != null)
-                    {
-                        paddleRes = await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken);
-                    }
-                    int paddleWordCount = paddleRes is { Success: true } ? CountWords(paddleRes.Text) : 0;
-
-                    if (pyOcrWordCount > 0 && pyOcrWordCount >= paddleWordCount)
-                    {
-                        var ocrContentText = BuildContentFromRows(pyOcr!.OcrRows!);
-                        pageContent = new PdfPageContent
-                        {
-                            PageNumber = page.Number,
-                            ExtractionType = "OCR (img2table + RapidOCR)",
-                            WordCount = CountWords(ocrContentText),
-                            Content = ocrContentText,
-                            TableRows = pyOcr.OcrRows!,
-                            RotationDegrees = pageRotation,
-                            ExtractionNotes = $"Extracted {pyOcr.OcrRows!.Count} rows offline via img2table + RapidOCR (ONNX CPU)."
-                        };
-                        rapidOcrPages++;
-                    }
-                    else if (paddleRes is { Success: true })
+                    if (paddleRes is { Success: true })
                     {
                         pageContent = new PdfPageContent
                         {
                             PageNumber = page.Number,
                             ExtractionType = paddleRes.ExtractionType,
-                            WordCount = paddleWordCount,
+                            WordCount = CountWords(paddleRes.Text),
                             Content = paddleRes.Text,
                             TableRows = paddleRes.TableRows,
                             RotationDegrees = pageRotation,
                             ExtractionNotes = paddleRes.Message
                         };
                         paddlePages++;
-                    }
-                    else if (pythonAudit is { Available: true, WordCount: >= 15 })
-                    {
-                        if (pythonAudit.Tables.Count == 0)
-                        {
-                            pythonAudit = await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true);
-                        }
-                        if (pythonAudit.Tables.Count > 0)
-                        {
-                            var pyRows = FlattenPythonTables(pythonAudit.Tables);
-                            var pyContent = BuildContentFromRows(pyRows);
-                            pageContent = new PdfPageContent
-                            {
-                                PageNumber = page.Number,
-                                ExtractionType = "Python (PyMuPDF + pdfplumber + img2table)",
-                                WordCount = CountWords(pyContent),
-                                Content = pyContent,
-                                TableRows = pyRows,
-                                RotationDegrees = pageRotation,
-                                ExtractionNotes = $"Recovered {pyRows.Count} rows offline via Python pdfplumber/img2table."
-                            };
-                            vectorPages++;
-                        }
-                        else
-                        {
-                            pageContent = CreateScannedFallbackPage(page, streamWords, pageRotation, paddleRes?.Message);
-                            scannedPages++;
-                        }
                     }
                     else
                     {
@@ -461,36 +346,6 @@ public class PdfExtractionService : IPdfExtractionService
                     }
                 }
 
-                // If PdfPig vector extraction missed words on a complex encoded stream while Python pdfplumber extracts clean tables, upgrade offline
-                if (mode != ExtractionMode.FullAi &&
-                    pythonAudit is { Available: true, WordCount: >= 15 } &&
-                    pageContent.TableRows.Count == 0 &&
-                    selectableChars >= MinSelectableCharsPerPage)
-                {
-                    if (pythonAudit.Tables.Count == 0)
-                    {
-                        pythonAudit = await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true);
-                    }
-                    if (pythonAudit.Tables.Count > 0)
-                    {
-                        var pyRows = FlattenPythonTables(pythonAudit.Tables);
-                        if (pyRows.Count > 0)
-                        {
-                            pageContent.TableRows = pyRows;
-                            pageContent.Content = BuildContentFromRows(pyRows);
-                            pageContent.WordCount = CountWords(pageContent.Content);
-                            pageContent.ExtractionType = "Python (PyMuPDF + pdfplumber)";
-                        }
-                    }
-                }
-
-                // Evaluate Python + local integrity quality before deciding whether Gemini OR 100% Local Ollama VLM/LLM should run
-                (double PyPct, List<string> PyMissing) pyAuditEval = (100.0, new List<string>());
-                if (pythonAudit is { Available: true, WordCount: > 0 } && pageContent.TableRows.Count > 0)
-                {
-                    pyAuditEval = PythonWorkerService.EvaluateCoverage(pythonAudit.Tokens, pageContent.TableRows);
-                }
-
                 string? qualityIssue = null;
                 if (mode == ExtractionMode.TokenSaver || mode == ExtractionMode.LocalAi)
                 {
@@ -499,24 +354,17 @@ public class PdfExtractionService : IPdfExtractionService
                     {
                         qualityIssue = integrityFail;
                     }
-                    if (string.IsNullOrWhiteSpace(qualityIssue) &&
-                        pythonAudit is { Available: true, WordCount: >= 15 } &&
-                        pyAuditEval.PyPct < 92.0)
-                    {
-                        qualityIssue = $"Python MuPDF token coverage {pyAuditEval.PyPct:0.0}% below threshold";
-                    }
                 }
 
                 bool useGemini = mode == ExtractionMode.TokenSaver && _geminiService is { IsConfigured: true };
-                bool verifiedByLocalMultiTool = selectableChars >= MinSelectableCharsPerPage &&
-                                                !IsTextLikelyGarbled(pageContent.Content) &&
-                                                pageContent.TableRows.Count > 0 &&
-                                                (pythonAudit is not { Available: true, WordCount: > 0 } || pyAuditEval.PyPct >= 96.0);
+                bool verifiedLocally = selectableChars >= MinSelectableCharsPerPage &&
+                                       !IsTextLikelyGarbled(pageContent.Content) &&
+                                       pageContent.TableRows.Count > 0;
 
                 // Ollama stays strictly dormant unless explicitly opted in on UI or config
                 bool useLocalVlm = ollamaAllowed && _localLlmVlmService != null &&
                                    (mode == ExtractionMode.LocalAi ||
-                                    (mode == ExtractionMode.TokenSaver && !useGemini && !string.IsNullOrWhiteSpace(qualityIssue) && !verifiedByLocalMultiTool));
+                                    (mode == ExtractionMode.TokenSaver && !useGemini && !string.IsNullOrWhiteSpace(qualityIssue) && !verifiedLocally));
 
                 // Cloud Gemini path (only when explicitly configured in TokenSaver mode)
                 if (useGemini && !string.IsNullOrWhiteSpace(qualityIssue))
@@ -572,12 +420,10 @@ public class PdfExtractionService : IPdfExtractionService
                 {
                     // 100% Local Ollama VLM + LLM verification & repair (zero cloud calls)
                     bool deterministicAlreadyExact = selectableChars >= MinSelectableCharsPerPage &&
-                                                     string.IsNullOrWhiteSpace(qualityIssue) &&
-                                                     pyAuditEval.PyPct >= 96.0;
+                                                     string.IsNullOrWhiteSpace(qualityIssue);
 
                     if (deterministicAlreadyExact)
                     {
-                        // Fast visual layout audit (~192 output tokens) without regenerating an already 100%-verified vector table
                         var (verified, vlmSummary) = await _localLlmVlmService!.VerifyPageLayoutWithVlmAsync(
                             pdfFilePath,
                             page.Number - 1,
@@ -587,10 +433,10 @@ public class PdfExtractionService : IPdfExtractionService
                         if (verified)
                         {
                             aiCallsMade++;
-                            lastModelUsed = $"Local Python + Ollama ({_localLlmVlmService.ActiveVisionModel})";
+                            lastModelUsed = $"Ollama ({_localLlmVlmService.ActiveVisionModel})";
                             var vlmVerifyTag = string.IsNullOrWhiteSpace(vlmSummary)
-                                ? $"Local VLM ({_localLlmVlmService.ActiveVisionModel}) cross-verified layout cleanly."
-                                : $"Local VLM ({_localLlmVlmService.ActiveVisionModel}) cross-verified: {vlmSummary}";
+                                ? $"Local VLM ({_localLlmVlmService.ActiveVisionModel}) verified layout."
+                                : $"Local VLM ({_localLlmVlmService.ActiveVisionModel}): {vlmSummary}";
                             pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(pageContent.ExtractionNotes)
                                 ? vlmVerifyTag
                                 : $"{pageContent.ExtractionNotes} | {vlmVerifyTag}";
@@ -598,12 +444,10 @@ public class PdfExtractionService : IPdfExtractionService
                     }
                     else
                     {
-                        string vlmReason = qualityIssue ?? "Full Local VLM+LLM extraction";
+                        string vlmReason = qualityIssue ?? "Local Ollama VLM+LLM extraction";
                         var cleanRef = streamWords.Count > 0
                             ? BuildCompactReferenceText(streamWords)
-                            : (pythonAudit is { Available: true, Tokens.Count: > 0 }
-                                ? string.Join(" ", pythonAudit.Tokens)
-                                : (!IsTextLikelyGarbled(pageContent.Content) ? pageContent.Content : null));
+                            : (!IsTextLikelyGarbled(pageContent.Content) ? pageContent.Content : null);
                         if (IsTextLikelyGarbled(cleanRef)) cleanRef = null;
 
                         var vlmResult = await _localLlmVlmService!.ExtractTableFromPageImageAsync(
@@ -617,27 +461,24 @@ public class PdfExtractionService : IPdfExtractionService
                         if (vlmResult.Success && vlmResult.TableRows.Count > 0)
                         {
                             var mergedRows = MergePreservingNonEmptyPdfPigCells(pageContent.TableRows, vlmResult.TableRows);
-                            if (pythonAudit is { Available: true, WordCount: > 0 })
+                            if (streamWords.Count > 0 && !ValidatePageIntegrity(streamWords, mergedRows, out _))
                             {
-                                var afterVlm = PythonWorkerService.EvaluateCoverage(pythonAudit.Tokens, mergedRows);
-                                if (afterVlm.MissingSamples.Count > 0)
+                                var missingSamples = BuildMissingTokenHint(streamWords, mergedRows)
+                                    .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                                    .ToList();
+                                if (missingSamples.Count > 0)
                                 {
                                     var llmRepaired = await _localLlmVlmService.ReconcileWithLlmAsync(
                                         mergedRows,
-                                        afterVlm.MissingSamples,
+                                        missingSamples,
                                         cleanRef,
                                         cancellationToken,
                                         forceRun: true);
                                     if (llmRepaired.Success && llmRepaired.TableRows.Count > 0)
                                     {
-                                        var afterLlm = PythonWorkerService.EvaluateCoverage(pythonAudit.Tokens, llmRepaired.TableRows);
-                                        if (afterLlm.CoveragePercent >= afterVlm.CoveragePercent)
-                                        {
-                                            mergedRows = llmRepaired.TableRows;
-                                        }
+                                        mergedRows = MergePreservingNonEmptyPdfPigCells(mergedRows, llmRepaired.TableRows);
                                     }
                                 }
-                                pyAuditEval = PythonWorkerService.EvaluateCoverage(pythonAudit.Tokens, mergedRows);
                             }
 
                             if (pageContent.ExtractionType.StartsWith("Scanned", StringComparison.OrdinalIgnoreCase))
@@ -650,62 +491,19 @@ public class PdfExtractionService : IPdfExtractionService
                             pageContent.Content = BuildContentFromRows(mergedRows);
                             pageContent.WordCount = CountWords(pageContent.Content);
                             aiCallsMade++;
-                            lastModelUsed = $"Local Python + Ollama ({_localLlmVlmService.ActiveVisionModel})";
-                            var note = $"Extracted locally via Ollama VLM+LLM ({vlmReason}).";
+                            lastModelUsed = $"Ollama ({_localLlmVlmService.ActiveVisionModel})";
+                            var note = $"Extracted via Ollama ({_localLlmVlmService.ActiveVisionModel}).";
                             pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(pageContent.ExtractionNotes)
                                 ? note
                                 : $"{pageContent.ExtractionNotes} | {note}";
                         }
                         else if (!string.IsNullOrWhiteSpace(vlmResult.Error))
                         {
-                            var fallbackNote = $"Local deterministic retained (Ollama note: {vlmResult.Error})";
+                            var fallbackNote = $"Local result retained (Ollama note: {vlmResult.Error})";
                             pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(pageContent.ExtractionNotes)
                                 ? fallbackNote
                                 : $"{pageContent.ExtractionNotes} | {fallbackNote}";
                         }
-                    }
-                }
-
-                if (mode != ExtractionMode.FullAi)
-                {
-                    var multiToolParts = new List<string>();
-                    if (pythonAudit is { Available: true, WordCount: > 0 } && pageContent.TableRows.Count > 0)
-                    {
-                        pyAuditEval = PythonWorkerService.EvaluateCoverage(pythonAudit.Tokens, pageContent.TableRows);
-                        var pyMiss = pyAuditEval.PyMissing.Count > 0
-                            ? $", diff: {string.Join(", ", pyAuditEval.PyMissing.Take(4))}"
-                            : string.Empty;
-                        multiToolParts.Add($"Python PyMuPDF ({pyAuditEval.PyPct:0.0}% of {pythonAudit.WordCount} words{pyMiss})");
-                    }
-                    if (cvAnalysis is { Success: true })
-                    {
-                        multiToolParts.Add(
-                            $"OpenCvSharp4 ({cvAnalysis.BlueStrikeCount} blue, {cvAnalysis.RedStrikeCount} red strikes; {cvAnalysis.GridHLineCount}H x {cvAnalysis.GridVLineCount}V grid)");
-
-                        if (!string.IsNullOrWhiteSpace(cvAnalysis.AuditOverlayFileName))
-                        {
-                            extractedImages.Add(new PdfExtractedImage
-                            {
-                                ImageId = $"P{page.Number}-CV-AUDIT",
-                                PageNumber = page.Number,
-                                RelativeFileName = cvAnalysis.AuditOverlayFileName,
-                                WidthPx = cvAnalysis.RenderWidthPx,
-                                HeightPx = cvAnalysis.RenderHeightPx,
-                                BoundsLeft = 0,
-                                BoundsBottom = 0,
-                                BoundsWidth = Math.Round(page.Width, 1),
-                                BoundsHeight = Math.Round(page.Height, 1),
-                                NearbyCaption = $"OpenCV Visual Audit ({cvAnalysis.BlueStrikeCount} blue, {cvAnalysis.RedStrikeCount} red strikes; {cvAnalysis.GridHLineCount}H x {cvAnalysis.GridVLineCount}V grid)"
-                            });
-                        }
-                    }
-
-                    if (multiToolParts.Count > 0)
-                    {
-                        var auditText = $"Multi-Tool Verified: {string.Join(" + ", multiToolParts)}.";
-                        pageContent.ExtractionNotes = string.IsNullOrWhiteSpace(pageContent.ExtractionNotes)
-                            ? auditText
-                            : $"{pageContent.ExtractionNotes} | {auditText}";
                     }
                 }
 
@@ -721,10 +519,9 @@ public class PdfExtractionService : IPdfExtractionService
             int aiPages = pages.Count(p =>
                 p.ExtractionType.StartsWith("AI", StringComparison.OrdinalIgnoreCase) ||
                 p.ExtractionType.Contains("Local VLM", StringComparison.OrdinalIgnoreCase));
-            int ocrLocalPages = paddlePages + rapidOcrPages;
-            string method = DetermineExtractionMethod(vectorPages, ocrLocalPages, aiPages, scannedPages);
+            string method = DetermineExtractionMethod(vectorPages, paddlePages, aiPages, scannedPages);
 
-            string status = scannedPages > 0 && vectorPages == 0 && ocrLocalPages == 0 && aiPages == 0
+            string status = scannedPages > 0 && vectorPages == 0 && paddlePages == 0 && aiPages == 0
                 ? "PartialScanned"
                 : "Processed";
 
@@ -733,11 +530,9 @@ public class PdfExtractionService : IPdfExtractionService
                 : (_geminiService?.ActiveModel ?? "gemini-3.8-flash");
             string modelUsed = aiCallsMade > 0 && !string.IsNullOrWhiteSpace(lastModelUsed)
                 ? lastModelUsed
-                : rapidOcrPages > 0
-                    ? "Local (img2table + RapidOCR ONNX)"
-                    : paddlePages > 0
-                        ? "Local (PdfPig + PaddleOCR)"
-                        : "Local (PdfPig)";
+                : paddlePages > 0
+                    ? "Local (PdfPig + PaddleOCR)"
+                    : "Local (PdfPig)";
 
             return new PdfExtractionResult(
                 pageCount,
@@ -1353,60 +1148,6 @@ public class PdfExtractionService : IPdfExtractionService
         return total >= 15 && (readable / (double)total) < 0.55;
     }
 
-    private static List<PdfPigStrikethroughService.StrikeSegment> FilterPythonMidbandStrikes(
-        IReadOnlyList<PdfPigStrikethroughService.StrikeSegment> pyStrikes,
-        IReadOnlyList<Letter> letters)
-    {
-        var result = new List<PdfPigStrikethroughService.StrikeSegment>();
-        if (pyStrikes.Count == 0 || letters.Count == 0) return result;
-
-        foreach (var s in pyStrikes)
-        {
-            double width = s.Right - s.Left;
-            if (width < 4.0 || s.Height > 1.8) continue;
-
-            // Only keep strokes that actually cross the middle 22%..78% height band of real glyph(s) (never table borders)
-            bool hitsGlyphMidband = false;
-            for (int i = 0; i < letters.Count; i++)
-            {
-                var l = letters[i];
-                var box = l.BoundingBox;
-                if (box.Width < 1.2 || box.Height < 2.2) continue;
-                double overlapX = Math.Min(s.Right, box.Right) - Math.Max(s.Left, box.Left);
-                if (overlapX < Math.Min(box.Width * 0.45, 2.5)) continue;
-                double lo = box.Bottom + box.Height * 0.22;
-                double hi = box.Bottom + box.Height * 0.78;
-                if (s.CenterY >= lo && s.CenterY <= hi)
-                {
-                    hitsGlyphMidband = true;
-                    break;
-                }
-            }
-
-            if (hitsGlyphMidband) result.Add(s);
-        }
-        return result;
-    }
-
-    private static List<List<string>> FlattenPythonTables(List<List<List<string>>> tables)
-    {
-        var rows = new List<List<string>>();
-        foreach (var t in tables)
-        {
-            foreach (var r in t)
-            {
-                if (r.Any(c => !string.IsNullOrWhiteSpace(c))) rows.Add(r);
-            }
-        }
-        if (rows.Count == 0) return rows;
-        int maxCols = rows.Max(r => r.Count);
-        foreach (var r in rows)
-        {
-            while (r.Count < maxCols) r.Add(string.Empty);
-        }
-        return rows;
-    }
-
     private static void MergeOpenCvStrikeLines(
         List<StrikeLine> vectorStrikes,
         IReadOnlyList<PdfPigStrikethroughService.StrikeSegment> cvStrikes)
@@ -1685,12 +1426,10 @@ public class PdfExtractionService : IPdfExtractionService
                 colText = BuildContentFromRows(colRows);
                 if (CountWords(colText) > gridWords)
                 {
-                    notes.Add($"Bordered grid covered {coverage:P0} of words; switched to column grid.");
                     return (colText, colRows, pageRotation != 0 ? $"Vector (Rotated {pageRotation:0}°)" : "Vector (Column-Grid Fallback)");
                 }
             }
 
-            notes.Add($"Bordered grid verified ({Math.Min(100, (int)Math.Round(coverage * 100))}% word coverage).");
             return (gridText, gridRows, pageRotation != 0 ? $"Vector Grid (Rotated {pageRotation:0}°)" : "Vector (Bordered Grid)");
         }
 
@@ -1707,12 +1446,10 @@ public class PdfExtractionService : IPdfExtractionService
                 colText = BuildContentFromRows(colRows);
                 if (CountWords(colText) > zoneWords)
                 {
-                    notes.Add($"Split zones covered {coverage:P0}; switched to column grid.");
                     return (colText, colRows, pageRotation != 0 ? $"Vector (Rotated {pageRotation:0}°)" : "Vector (Column-Grid Fallback)");
                 }
             }
 
-            notes.Add("Detected left/right page zones.");
             return (zoneText, zoneRows, pageRotation != 0 ? $"Vector Multi-Zone (Rotated {pageRotation:0}°)" : "Vector (Multi-Zone Grid)");
         }
 

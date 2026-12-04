@@ -2017,9 +2017,9 @@ public class PdfExtractionTests : IDisposable
     }
 
     [Fact]
-    public async Task PythonWorkerService_And_LocalOllamaVlmService_WorkOfflineAndPreserveAccuracy()
+    public async Task LocalOllamaVlmService_WorksOfflineAndPreservesAccuracy()
     {
-        var pdfPath = Path.Combine(_tempDir, "local_python_vlm.pdf");
+        var pdfPath = Path.Combine(_tempDir, "local_ollama_vlm.pdf");
         var builder = new PdfDocumentBuilder();
         var font = builder.AddStandard14Font(Standard14Font.Helvetica);
         var page = builder.AddPage(PageSize.A4);
@@ -2035,17 +2035,7 @@ public class PdfExtractionTests : IDisposable
         page.AddText("718.7", 9, new PdfPoint(180, 725), font);
         File.WriteAllBytes(pdfPath, builder.Build());
 
-        // 1. Verify Python (PyMuPDF + pdfplumber) offline engine if .venv exists
-        var pySvc = new PythonWorkerService();
-        if (pySvc.IsAvailable)
-        {
-            var pyAudit = await pySvc.AnalyzePageAsync(pdfPath, 1, includeTables: true);
-            Assert.True(pyAudit.Available);
-            Assert.Contains("718.7", pyAudit.Tokens);
-            Assert.True(pyAudit.Tables.Count >= 1);
-        }
-
-        // 2. Verify Ollama LocalLlmVlmService via offline mocked HTTP /api/tags + /api/chat
+        // Verify Ollama LocalLlmVlmService via offline mocked HTTP /api/tags + /api/chat
         var handler = new DelegateHttpMessageHandler(req =>
         {
             var url = req.RequestUri?.AbsolutePath ?? string.Empty;
@@ -2082,7 +2072,6 @@ public class PdfExtractionTests : IDisposable
 
         var service = new PdfExtractionService(
             NullLogger<PdfExtractionService>.Instance,
-            pythonWorkerService: pySvc,
             localLlmVlmService: localVlm);
 
         var res = await service.ExtractAsync(pdfPath, ExtractionMode.LocalAi);
@@ -2242,14 +2231,14 @@ public class PdfExtractionTests : IDisposable
         Assert.Equal(cpCol, p1Logo.TargetColIndex);
         Assert.True(p1Logo.TargetRowIndex < cpRow);
         Assert.DoesNotContain(resWithImgs.Pages.SelectMany(pg => pg.TableRows).SelectMany(r => r), c => c.Contains("[IMG:"));
+        Assert.DoesNotContain(resWithImgs.Pages.SelectMany(pg => pg.Images), img => img.ImageId.EndsWith("-CV-AUDIT"));
+        Assert.DoesNotContain("Bordered grid verified", resWithImgs.Pages[0].ExtractionNotes ?? string.Empty);
+        Assert.DoesNotContain("Multi-Tool Verified", resWithImgs.Pages[0].ExtractionNotes ?? string.Empty);
     }
 
     [Fact]
-    public async Task ScannedImageTablePdf_ExtractsFastViaImg2TableAndRapidOcrOnnx()
+    public async Task ScannedImageTablePdf_ExtractsOfflineViaPaddleOcr()
     {
-        var pyWorker = new PythonWorkerService();
-        Assert.True(pyWorker.IsAvailable, "Local Python .venv worker must be discovered.");
-
         // Render a crisp bordered engineering table PNG (0 PDF text letters -> genuine scanned PDF test)
         using var bmp = new SKBitmap(900, 320);
         using (var canvas = new SKCanvas(bmp))
@@ -2282,19 +2271,20 @@ public class PdfExtractionTests : IDisposable
         byte[] pngBytes;
         using (var enc = bmp.Encode(SKEncodedImageFormat.Png, 100)) pngBytes = enc.ToArray();
 
-        var pdfPath = Path.Combine(_tempDir, "scanned_onnx_table.pdf");
+        var pdfPath = Path.Combine(_tempDir, "scanned_paddle_table.pdf");
         var builder = new PdfDocumentBuilder();
         var page = builder.AddPage(PageSize.A4);
         page.AddPng(pngBytes, new PdfRectangle(40, 520, 540, 700));
         File.WriteAllBytes(pdfPath, builder.Build());
 
+        using var paddle = new PaddleLocalService(NullLogger<PaddleLocalService>.Instance);
         var service = new PdfExtractionService(
             NullLogger<PdfExtractionService>.Instance,
-            pythonWorkerService: pyWorker);
+            paddleLocalService: paddle);
 
         var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
         Assert.Equal("Processed", result.Status);
-        Assert.Contains("RapidOCR", result.ModelUsed);
+        Assert.Contains("PaddleOCR", result.ModelUsed);
         Assert.Contains("V-101", result.RawText);
         Assert.Contains("ASTM", result.RawText);
         Assert.Contains("P-202", result.RawText);

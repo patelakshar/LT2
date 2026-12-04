@@ -4,7 +4,7 @@
     <TargetFramework>net11.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <DefaultItemExcludes>$(DefaultItemExcludes);.venv/**;.venv\**;UploadedPdfs/**;UploadedPdfs\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);UploadedPdfs/**;UploadedPdfs\**</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>

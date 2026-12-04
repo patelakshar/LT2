@@ -58,7 +58,6 @@ builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(connectionString));
 
 builder.Services.AddSingleton<OpenCvVerificationService>();
-builder.Services.AddSingleton<PythonWorkerService>();
 builder.Services.AddSingleton<IPaddleLocalService, PaddleLocalService>();
 builder.Services.AddHttpClient<LocalLlmVlmService>();
 builder.Services.AddHttpClient<IGeminiService, GeminiService>();

@@ -150,9 +150,7 @@ public class PdfPageContent
     {
         if (ExtractionType.Contains("Ollama", StringComparison.OrdinalIgnoreCase) ||
             ExtractionType.Contains("Local VLM", StringComparison.OrdinalIgnoreCase))
-            return string.IsNullOrWhiteSpace(documentModelUsed) ? "Python + Ollama VLM" : documentModelUsed;
-        if (ExtractionType.Contains("Python", StringComparison.OrdinalIgnoreCase))
-            return "Python (PyMuPDF + pdfplumber)";
+            return string.IsNullOrWhiteSpace(documentModelUsed) ? "Ollama VLM" : documentModelUsed;
         if (ExtractionType.Contains("Hybrid", StringComparison.OrdinalIgnoreCase) &&
             ExtractionType.Contains("PaddleOCR", StringComparison.OrdinalIgnoreCase))
             return "PdfPig + Sdcb.PaddleOCR";
@@ -183,6 +181,5 @@ public class PdfExtractedImage
     public int? TargetRowIndex { get; set; }
     public int? TargetColIndex { get; set; }
     public bool IsMeaningfulPhoto =>
-        !ImageId.EndsWith("-CV-AUDIT", StringComparison.OrdinalIgnoreCase) &&
-        (BoundsWidth >= 18.0 || BoundsHeight >= 18.0);
+        BoundsWidth >= 18.0 || BoundsHeight >= 18.0;
 }

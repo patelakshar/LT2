@@ -155,7 +155,7 @@ public sealed class LocalLlmVlmService
             byte[] imgBytes = RenderCappedPng(pdfFilePath, zeroBasedPageIndex);
             var refSection = string.IsNullOrWhiteSpace(cleanReferenceText)
                 ? string.Empty
-                : "\n\nLOCAL PYTHON/OCR WORD REFERENCE (use exact numbers/codes/units from this reference; never guess unseen text):\n" +
+                : "\n\nLOCAL PDF WORD REFERENCE (use exact numbers/codes/units from this reference; never guess unseen text):\n" +
                   (cleanReferenceText.Length > 2800 ? cleanReferenceText[..2800] : cleanReferenceText);
 
             var prompt =
@@ -226,7 +226,7 @@ public sealed class LocalLlmVlmService
     public async Task<GeminiExtractionResult> ReconcileWithLlmAsync(
         List<List<string>> candidateRows,
         IReadOnlyList<string> missingTokens,
-        string? pythonReferenceText,
+        string? referenceText,
         CancellationToken cancellationToken = default,
         bool forceRun = false)
     {
@@ -244,7 +244,7 @@ public sealed class LocalLlmVlmService
                 $"MISSING SOURCE TOKENS: {string.Join(", ", missingTokens.Take(30))}\n" +
                 "Return strict JSON: {\"rows\":[[\"c1\",\"c2\"]],\"summary\":\"reconciled missing tokens\"}.\n\n" +
                 $"CURRENT TABLE:\n{tablePreview}\n\n" +
-                (string.IsNullOrWhiteSpace(pythonReferenceText) ? string.Empty : $"SOURCE TEXT:\n{pythonReferenceText[..Math.Min(2500, pythonReferenceText.Length)]}");
+                (string.IsNullOrWhiteSpace(referenceText) ? string.Empty : $"SOURCE TEXT:\n{referenceText[..Math.Min(2500, referenceText.Length)]}");
 
             var rawText = await CallOllamaChatAsync(_textModel, prompt, null, numPredict: 1536, cancellationToken);
             return ParseTableJsonResult(rawText, _textModel);
