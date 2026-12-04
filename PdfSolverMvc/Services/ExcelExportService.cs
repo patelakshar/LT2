@@ -12,8 +12,12 @@ public class ExcelExportService
         _exportService = exportService ?? new ExportService();
     }
 
-    public byte[] ExportToExcel(PdfDocumentRecord document, List<PdfPageContent> pages, bool excludeStruckCells = false)
+    public byte[] ExportToExcel(
+        PdfDocumentRecord document,
+        List<PdfPageContent> pages,
+        bool excludeStruckCells = false,
+        string? imageFolder = null)
     {
-        return _exportService.ExportToExcel(document, pages, excludeStruckCells);
+        return _exportService.ExportToExcel(document, pages, excludeStruckCells, imageFolder);
     }
 }

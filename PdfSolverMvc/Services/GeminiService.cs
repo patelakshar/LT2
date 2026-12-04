@@ -128,6 +128,16 @@ public sealed class GeminiService : IGeminiService
         }
     }
 
+    private const string MasterExtractionPrompt =
+        "You are a precision engineering document extraction engine specializing in Piping Material Specifications (PMS), valve/component matrices, and API equipment datasheets.\n" +
+        "Extract all content from the provided page into strict valid JSON (no markdown fences or commentary): {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line summary\"}.\n\n" +
+        "CRITICAL RULES:\n" +
+        "1. RECTANGULAR GRID: Every row in \"rows\" MUST have the exact same column count (pad shorter rows with \"\"). Never drop words, headers, footers, notes, units, signs (+/-), or blank cells.\n" +
+        "2. STRIKETHROUGH (~~...~~): Wrap ONLY text visually crossed out (horizontal, diagonal, or colored strike line) in ~~struck text~~. Evaluate per token/phrase, NEVER per row/line: do not bleed ~~...~~ onto uncrossed stacked lines above/below, neighboring uncrossed MESC/DN/description cells, uncrossed blue/red revision text, bold section headers (Pipes, Flanges, Fittings, Reducing fittings, Valves, Instruments, Miscellaneous), or underlines/borders. Join contiguous struck phrases across hyphens/slashes/parens (e.g. ~~DN 15-50~~, ~~Body: ASTM A182-F316~~). Keep standalone -, –, /, ., --- and Remarks statuses (Deleted, Revised, Newly added, To be provided later) plain. If an entire row is deleted (Remarks = \"Deleted\" or whole row struck), wrap every non-empty alphanumeric cell in that row (except Remarks) in ~~...~~.\n" +
+        "3. MULTI-ZONE SPLIT PAGES: When a page has independent Left and Right tables/zones (e.g. Left: Component Material Description / Design limits + Notes / Bolting; Right: Valves + Miscellaneous / Branch connections + Code legend + Title block), extract the ENTIRE Left Zone top-to-bottom first, then the ENTIRE Right Zone top-to-bottom. Never merge Left and Right items onto shared rows.\n" +
+        "4. ROW INTEGRITY: Keep multi-line cells (e.g. Valve description + Stem 120mm (Note ...), Body: + Trim:, fastener coatings, wrapped Notes) inside a single logical row. Never collapse multi-column tables (PIPING COMPONENTS DN 15..1050, Design limits, Branch connections 90 degrees, Table of schedules, Code legend, BOLTING, datasheets) into space-joined single strings; never merge sub-table titles into data rows.\n" +
+        "5. READING ORDER, PUNCTUATION & BANNERS: Keep strict left-to-right reading order inside wrapped paragraphs (keep °C, °F, subscripts, colored tokens in place). Preserve exact spacing after commas/hyphens (e.g. 19, 33, AISI 316, PTFE, Flange - 300#, Valve - Extended Stem 120mm) and never split words across columns. Capture the full top running header (DEP ... Page X of Y) in row 1 and full bottom footer (M5TY-...-Rev 1, Metric units) at the end; ignore small margin revision triangles (1). Never guess or invent unseen text.";
+
     public async Task<GeminiExtractionResult> ExtractTableFromPageImageAsync(
         string pdfFilePath,
         int zeroBasedPageIndex,
@@ -146,17 +156,10 @@ public sealed class GeminiService : IGeminiService
 
             var refSection = string.IsNullOrWhiteSpace(cleanReferenceText)
                 ? string.Empty
-                : "\n\nPDF TEXT REFERENCE (make sure none of these words, codes, or numbers are dropped; use the image for column alignment, blank cells, and cross-outs):\n" +
+                : "\n\nPDF TEXT REFERENCE (verify zero dropped tokens, exact codes/numbers, and full header/footer words; use the image for layout zones, column alignment, blank cells, and visual strikethroughs):\n" +
                   (cleanReferenceText.Length > 12000 ? cleanReferenceText[..12000] : cleanReferenceText);
 
-            var prompt =
-                "Extract every row, header, note, and column from this PDF page image without skipping any words or rightmost columns. " +
-                "Look for any struck-through or crossed-out words/rows (horizontal, diagonal, hand-drawn, black, red, blue, or green) and wrap them in ~~text~~. " +
-                "Join adjacent crossed-out words into one span like ~~PROCESS - WET SOUR SERVICE~~. " +
-                "Do not wrap standalone dashes or punctuation (-, --, /, .) in ~~...~~; keep them plain. " +
-                "Keep empty cells as \"\" so columns stay aligned, and never guess or invent values. " +
-                "Return only valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short 1-line summary\"}." +
-                refSection;
+            var prompt = MasterExtractionPrompt + refSection;
 
             var payload = BuildPayload(prompt, pngBytes, _maxOutputTokens);
             return await SendGeminiTableRequestAsync(payload, $"Vision p{zeroBasedPageIndex + 1}", cancellationToken);
@@ -181,11 +184,7 @@ public sealed class GeminiService : IGeminiService
         try
         {
             var trimmed = compactPageText.Length > 16000 ? compactPageText[..16000] : compactPageText;
-            var prompt =
-                "Clean up OCR mistakes and align the table columns for this PDF text. " +
-                "Keep crossed-out text wrapped in ~~text~~ and leave standalone dashes plain. " +
-                "Keep all numbers, units, and pipe codes exact. " +
-                "Return only valid JSON: {\"rows\":[[\"cell1\",\"cell2\"]],\"summary\":\"short summary\"}.\n\nTEXT:\n" + trimmed;
+            var prompt = MasterExtractionPrompt + "\n\nRepair text spacing, column alignment, and split/merged rows for this extracted PDF text without dropping tokens or altering numbers/units:\n\nTEXT:\n" + trimmed;
 
             var payload = BuildPayload(prompt, pngBytes: null, _maxOutputTokens);
             return await SendGeminiTableRequestAsync(payload, "TextRepair", cancellationToken);
@@ -338,7 +337,7 @@ public sealed class GeminiService : IGeminiService
         {
             var modelName = _models[mIdx];
             bool hasMoreModels = mIdx < _models.Count - 1;
-            int timeoutSeconds = hasMoreModels ? 18 : 60;
+            int timeoutSeconds = hasMoreModels ? 45 : 65;
 
             for (int keyIdx = 0; keyIdx < _apiKeys.Count; keyIdx++)
             {

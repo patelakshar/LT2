@@ -25,14 +25,18 @@ pdfsolver.db*
 UploadedPdfs/*
 !UploadedPdfs/.gitkeep
 ExtractedImages/
-tessdata/
-*.traineddata
 TestResults/
 *.log
 *.tmp
 *.csv
 *.txt
+!PdfSolverMvc/PythonWorker/requirements.txt
 *.pdf
+
+## Python local worker venv & cache
+.venv/
+__pycache__/
+*.py[cod]
 
 ## OS generated
 .DS_Store

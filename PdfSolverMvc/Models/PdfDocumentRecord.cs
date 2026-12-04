@@ -20,13 +20,13 @@ public class PdfDocumentRecord
     public int PageCount { get; set; }
 
     /// <summary>
-    /// DirectText, OcrFallback, HybridOcr, NeedsOcr, or Failed
+    /// DirectText, PaddleLocal, HybridLocal, HybridAi, AiExtracted, ScannedOnly, or Failed
     /// </summary>
     [MaxLength(50)]
     public string ExtractionMethod { get; set; } = "DirectText";
 
     /// <summary>
-    /// Processed, PartialOcrNeeded, or Error
+    /// Processed, PartialScanned, or Error
     /// </summary>
     [MaxLength(50)]
     public string Status { get; set; } = "Processed";
@@ -69,6 +69,32 @@ public class PdfDocumentRecord
     public string? AiSolution { get; set; }
 
     public string? Notes { get; set; }
+
+    /// <summary>
+    /// Human-readable name of the extraction library/engine(s) used (e.g. PdfPig, Sdcb.PaddleOCR, Gemini).
+    /// </summary>
+    public string GetToolSummary()
+    {
+        if (ModelUsed.Contains("Ollama", StringComparison.OrdinalIgnoreCase) ||
+            ExtractionMethod.Contains("LocalVlm", StringComparison.OrdinalIgnoreCase))
+            return ModelUsed;
+        if (ExtractionMethod.Equals("PaddleLocal", StringComparison.OrdinalIgnoreCase))
+            return "Sdcb.PaddleOCR";
+        if (ExtractionMethod.Equals("HybridLocal", StringComparison.OrdinalIgnoreCase) ||
+            ModelUsed.Contains("PaddleOCR", StringComparison.OrdinalIgnoreCase))
+            return "PdfPig + Sdcb.PaddleOCR";
+        if (ExtractionMethod.Equals("DirectText", StringComparison.OrdinalIgnoreCase))
+            return "PdfPig";
+        if (ExtractionMethod.Equals("HybridAi", StringComparison.OrdinalIgnoreCase))
+            return ModelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase)
+                ? "PdfPig"
+                : $"PdfPig + Gemini ({ModelUsed})";
+        if (ExtractionMethod.Equals("ScannedOnly", StringComparison.OrdinalIgnoreCase))
+            return "PdfPig (Scanned)";
+        if (!string.IsNullOrWhiteSpace(ModelUsed) && !ModelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase))
+            return $"Gemini ({ModelUsed})";
+        return "PdfPig";
+    }
 }
 
 public class PdfPageContent
@@ -84,27 +110,12 @@ public class PdfPageContent
     public List<List<string>> TableRows { get; set; } = new();
 
     /// <summary>
-    /// Unmodified raw OCR or raw reading-order text before layout reconstruction.
-    /// </summary>
-    public string? RawOcrText { get; set; }
-
-    /// <summary>
-    /// Mean OCR confidence (0.0 to 1.0) when OCR was used.
-    /// </summary>
-    public float? OcrConfidence { get; set; }
-
-    /// <summary>
-    /// Tesseract PageSegMode that produced the winning OCR result.
-    /// </summary>
-    public string? SelectedPsm { get; set; }
-
-    /// <summary>
-    /// Page rotation in degrees (e.g., 0, 90, 180, 270) or deskew angle.
+    /// Page rotation in degrees (e.g., 0, 90, 180, 270).
     /// </summary>
     public double? RotationDegrees { get; set; }
 
     /// <summary>
-    /// Per-page extraction diagnostics (e.g., low-confidence warning, fallback DPI used).
+    /// Per-page extraction diagnostics.
     /// </summary>
     public string? ExtractionNotes { get; set; }
 
@@ -114,12 +125,12 @@ public class PdfPageContent
     public List<PdfExtractedImage> Images { get; set; } = new();
 
     /// <summary>
-    /// Character accuracy against selectable source text. Null for OCR-only pages.
+    /// Character accuracy against selectable source text.
     /// </summary>
     public double? CharacterAccuracy { get; set; }
 
     /// <summary>
-    /// Word accuracy against selectable source text. Null for OCR-only pages.
+    /// Word accuracy against selectable source text.
     /// </summary>
     public double? WordAccuracy { get; set; }
 
@@ -134,6 +145,27 @@ public class PdfPageContent
     /// Serialized as JSON array of arrays: [[bool, bool...], [bool, bool...]...].
     /// </summary>
     public string? StruckCellsMask { get; set; }
+
+    public string GetToolName(string? documentModelUsed = null)
+    {
+        if (ExtractionType.Contains("Ollama", StringComparison.OrdinalIgnoreCase) ||
+            ExtractionType.Contains("Local VLM", StringComparison.OrdinalIgnoreCase))
+            return string.IsNullOrWhiteSpace(documentModelUsed) ? "Python + Ollama VLM" : documentModelUsed;
+        if (ExtractionType.Contains("Python", StringComparison.OrdinalIgnoreCase))
+            return "Python (PyMuPDF + pdfplumber)";
+        if (ExtractionType.Contains("Hybrid", StringComparison.OrdinalIgnoreCase) &&
+            ExtractionType.Contains("PaddleOCR", StringComparison.OrdinalIgnoreCase))
+            return "PdfPig + Sdcb.PaddleOCR";
+        if (ExtractionType.StartsWith("PaddleOCR", StringComparison.OrdinalIgnoreCase))
+            return "Sdcb.PaddleOCR";
+        if (ExtractionType.StartsWith("AI", StringComparison.OrdinalIgnoreCase))
+            return string.IsNullOrWhiteSpace(documentModelUsed) || documentModelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase)
+                ? "Gemini AI"
+                : $"Gemini ({documentModelUsed})";
+        if (ExtractionType.StartsWith("Scanned", StringComparison.OrdinalIgnoreCase))
+            return "None (Scanned)";
+        return "PdfPig";
+    }
 }
 
 public class PdfExtractedImage
@@ -148,4 +180,9 @@ public class PdfExtractedImage
     public double BoundsWidth { get; set; }
     public double BoundsHeight { get; set; }
     public string? NearbyCaption { get; set; }
+    public int? TargetRowIndex { get; set; }
+    public int? TargetColIndex { get; set; }
+    public bool IsMeaningfulPhoto =>
+        !ImageId.EndsWith("-CV-AUDIT", StringComparison.OrdinalIgnoreCase) &&
+        (BoundsWidth >= 18.0 || BoundsHeight >= 18.0);
 }

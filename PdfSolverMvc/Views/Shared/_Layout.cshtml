@@ -1,11 +1,18 @@
 @inject Microsoft.Extensions.Configuration.IConfiguration Configuration
 @inject PdfSolverMvc.Services.IGeminiService GeminiService
+@inject PdfSolverMvc.Services.PythonWorkerService PythonWorker
+@inject PdfSolverMvc.Services.LocalLlmVlmService LocalOllamaService
 @{
     var currentAction = ViewContext.RouteData.Values["action"]?.ToString() ?? "";
     bool hasApiKey = GeminiService.IsConfigured;
     int keyCount = GeminiService.ConfiguredKeyCount;
-    var activeModel = (Configuration["Gemini:Model"] ?? GeminiService.ActiveModel ?? "gemini-3.8-flash").Trim();
     var modelChainText = string.Join(" → ", GeminiService.ModelChain);
+    var ollamaModel = LocalOllamaService.ActiveVisionModel;
+    bool ollamaEnabled = LocalOllamaService.IsEnabled;
+    bool pythonReady = PythonWorker.IsAvailable;
+    var topBadgeText = hasApiKey
+        ? (ollamaEnabled ? "Gemini + Ollama Ready" : "Local + Gemini Ready")
+        : (ollamaEnabled ? "Local + Ollama Ready" : "Local Mode");
 }
 <!DOCTYPE html>
 <html lang="en">
@@ -43,14 +50,14 @@
             </ul>
 
             <div class="lt-topbar-right">
-                <span class="lt-status-pill">
+                <span class="lt-status-pill" id="topEngineStatusPill">
                     <i class="bi @(hasApiKey ? "bi-stars text-warning" : "bi-shield-check text-info")"></i>
-                    <span>@(hasApiKey ? "Local + AI Ready" : "Local Mode Only")</span>
+                    <span id="topEngineStatusText">@topBadgeText</span>
                 </span>
 
-                <button type="button" class="lt-api-settings-btn" data-bs-toggle="modal" data-bs-target="#apiKeyStatusModal" title="AI &amp; API Key Settings">
-                    <i class="bi @(hasApiKey ? "bi-key-fill text-success" : "bi-key text-warning")"></i>
-                    <span>API Key</span>
+                <button type="button" class="lt-api-settings-btn" data-bs-toggle="modal" data-bs-target="#apiKeyStatusModal" title="AI Engine, Gemini API Keys &amp; Ollama Controls">
+                    <i class="bi @(hasApiKey ? "bi-key-fill text-success" : "bi-cpu text-info")"></i>
+                    <span>AI &amp; Ollama</span>
                 </button>
             </div>
         </div>
@@ -82,29 +89,55 @@
         </div>
     </footer>
 
-    <!-- API Key & Engine Status Modal -->
+    <!-- AI Engine, Gemini API Key & Ollama Control Modal -->
     <div class="modal fade" id="apiKeyStatusModal" tabindex="-1" aria-labelledby="apiKeyStatusModalLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-centered">
             <div class="modal-content border-0 shadow">
                 <div class="modal-header" style="background-color: #162238; color: #ffffff;">
                     <h5 class="modal-title fs-6 fw-bold" id="apiKeyStatusModalLabel">
-                        <i class="bi bi-key-fill text-warning me-2"></i>AI Engine &amp; API Key Status
+                        <i class="bi bi-sliders2 text-warning me-2"></i>AI Engine, Gemini &amp; Ollama Controls
                     </h5>
                     <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body small">
+                    <form id="ollamaAntiforgeryForm" class="d-none">@Html.AntiForgeryToken()</form>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Gemini API Key</span>
+                        <span class="text-muted fw-semibold">Cloud Gemini API</span>
                         <span class="badge @(hasApiKey ? "bg-success" : "bg-warning text-dark")">
-                            @(hasApiKey ? $"Configured ({keyCount} {(keyCount == 1 ? "key" : "keys")})" : "Not Configured (Local Only)")
+                            @(hasApiKey ? $"Configured ({keyCount} {(keyCount == 1 ? "key" : "keys")})" : "Not Configured")
                         </span>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Model Order</span>
+                        <span class="text-muted fw-semibold">Gemini Model Chain</span>
                         <code class="text-dark fw-semibold">@modelChainText</code>
                     </div>
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
+                        <span class="text-muted fw-semibold">Python (PyMuPDF + pdfplumber)</span>
+                        <span class="badge @(pythonReady ? "bg-success" : "bg-warning text-dark")">
+                            @(pythonReady ? "Ready (.venv)" : "Not Configured")
+                        </span>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom gap-2">
+                        <div>
+                            <div class="text-muted fw-semibold">Local Ollama (@ollamaModel)</div>
+                            <div class="text-muted" id="modalOllamaMsg" style="font-size: 11px;">
+                                @(ollamaEnabled ? "Enabled (will run locally when needed)." : "Dormant (OFF by default — will NOT run unless you enable it).")
+                            </div>
+                        </div>
+                        <div class="d-flex align-items-center gap-2">
+                            <span class="badge @(ollamaEnabled ? "bg-success" : "bg-secondary")" id="modalOllamaBadge">
+                                @(ollamaEnabled ? "Enabled" : "Off")
+                            </span>
+                            <button type="button"
+                                    class="btn btn-sm @(ollamaEnabled ? "btn-outline-danger" : "btn-outline-primary") text-nowrap"
+                                    id="modalOllamaToggleBtn"
+                                    onclick="toggleOllamaFromUi(@(ollamaEnabled ? "false" : "true"))">
+                                @(ollamaEnabled ? "Turn Off" : "Run Ollama")
+                            </button>
+                        </div>
+                    </div>
                     <div class="pt-3 text-muted">
-                        Digital PDFs run locally via <strong>PdfPig</strong> first (0 AI tokens in Local/Hybrid modes). Add keys in <code>appsettings.Development.json</code> (<code>Gemini:ApiKeys</code>) or set <code>GEMINI_API_KEYS</code> for multi-account rotation.
+                        Vector PDFs extract locally first via <strong>PdfPig + Python + OpenCV + Poppler</strong> (0 AI tokens in Hybrid mode). Cloud <strong>Gemini</strong> handles complex pages when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
                     </div>
                 </div>
                 <div class="modal-footer border-top-0">
@@ -115,6 +148,69 @@
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+    <script>
+        async function toggleOllamaFromUi(enable) {
+            const btn = document.getElementById('modalOllamaToggleBtn');
+            const badge = document.getElementById('modalOllamaBadge');
+            const msgEl = document.getElementById('modalOllamaMsg');
+            const topText = document.getElementById('topEngineStatusText');
+            const uploadSwitch = document.getElementById('useOllamaSwitch');
+            const uploadBadge = document.getElementById('uploadOllamaStateBadge');
+            const tokenInput = document.querySelector('#ollamaAntiforgeryForm input[name="__RequestVerificationToken"], input[name="__RequestVerificationToken"]');
+
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = enable ? 'Starting...' : 'Stopping...';
+            }
+
+            try {
+                const body = new URLSearchParams();
+                body.append('enable', enable ? 'true' : 'false');
+                if (tokenInput) body.append('__RequestVerificationToken', tokenInput.value);
+
+                const res = await fetch('/Pdf/ToggleOllama', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
+                    body: body.toString()
+                });
+                const data = await res.json();
+                const isOn = !!data.enabled;
+
+                if (badge) {
+                    badge.className = 'badge ' + (isOn ? 'bg-success' : 'bg-secondary');
+                    badge.textContent = isOn ? 'Enabled' : 'Off';
+                }
+                if (btn) {
+                    btn.className = 'btn btn-sm text-nowrap ' + (isOn ? 'btn-outline-danger' : 'btn-outline-primary');
+                    btn.textContent = isOn ? 'Turn Off' : 'Run Ollama';
+                    btn.setAttribute('onclick', `toggleOllamaFromUi(${isOn ? 'false' : 'true'})`);
+                }
+                if (msgEl && data.message) {
+                    msgEl.textContent = data.message;
+                }
+                if (topText) {
+                    const hasGemini = @(hasApiKey ? "true" : "false");
+                    topText.textContent = hasGemini
+                        ? (isOn ? 'Gemini + Ollama Ready' : 'Local + Gemini Ready')
+                        : (isOn ? 'Local + Ollama Ready' : 'Local Mode');
+                }
+                if (uploadSwitch) {
+                    uploadSwitch.checked = isOn;
+                }
+                if (uploadBadge) {
+                    uploadBadge.className = 'badge ' + (isOn ? 'bg-success' : 'bg-secondary');
+                    uploadBadge.textContent = isOn ? 'ON' : 'OFF';
+                }
+                if (typeof syncToolIndicator === 'function') {
+                    syncToolIndicator();
+                }
+            } catch (err) {
+                if (msgEl) msgEl.textContent = 'Could not toggle Ollama status cleanly.';
+            } finally {
+                if (btn) btn.disabled = false;
+            }
+        }
+    </script>
     @await RenderSectionAsync("Scripts", required: false)
 </body>
 </html>

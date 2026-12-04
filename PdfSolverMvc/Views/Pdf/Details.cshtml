@@ -4,39 +4,121 @@
 @model PdfDetailsViewModel
 @{
     ViewData["Title"] = $"List Information - {Model.Document.OriginalFileName}";
+    var totalImages = Model.Pages.Sum(p => p.Images?.Count ?? 0);
     var modelUsed = !string.IsNullOrWhiteSpace(Model.Document.ModelUsed) ? Model.Document.ModelUsed : "Local (PdfPig)";
-    var usedAiModel = !modelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase) || Model.Document.TotalTokens > 0;
-    var modelBadgeText = usedAiModel
-        ? $"Gemini: {modelUsed} • {Model.Document.TotalTokens:N0} tokens"
-        : $"Local (PdfPig) • {Model.Document.TotalTokens:N0} tokens";
+    var toolSummary = Model.Document.GetToolSummary();
+    var usedAiModel = toolSummary.Contains("Gemini", StringComparison.OrdinalIgnoreCase) || Model.Document.TotalTokens > 0;
+    var modelBadgeText = $"{toolSummary} • {Model.Document.TotalTokens:N0} tokens";
 
     bool HasStrikethrough(string? text) => !string.IsNullOrEmpty(text) && text.Contains("~~");
     bool IsEntirelyStruck(string? text) => !string.IsNullOrEmpty(text) && text.Trim().StartsWith("~~") && text.Trim().EndsWith("~~") && text.Trim().Length > 4;
 
-    Microsoft.AspNetCore.Html.IHtmlContent RenderMarkup(string? text)
+    Microsoft.AspNetCore.Html.IHtmlContent RenderMarkup(string? text, PdfSolverMvc.Models.PdfPageContent? page = null)
     {
         if (string.IsNullOrEmpty(text)) return Microsoft.AspNetCore.Html.HtmlString.Empty;
-        if (!text.Contains("~~")) return new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(text));
-
-        var pattern = @"~~(.*?)~~";
-        var replaced = Regex.Replace(text, pattern, m =>
+        if (!text.Contains("~~") && !text.Contains("[IMG:", StringComparison.OrdinalIgnoreCase))
         {
-            var inner = System.Net.WebUtility.HtmlEncode(m.Groups[1].Value);
-            return $"<del class=\"strike-text\">{inner}</del>";
-        });
+            return new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(text));
+        }
 
-        return new Microsoft.AspNetCore.Html.HtmlString(replaced);
+        var tokenRegex = new Regex(@"~~(.*?)~~|\[IMG:\s*(P\d+-IMG\d+)\s*\]", RegexOptions.IgnoreCase);
+        var sb = new System.Text.StringBuilder();
+        int pos = 0;
+
+        foreach (Match m in tokenRegex.Matches(text))
+        {
+            if (m.Index > pos)
+            {
+                sb.Append(System.Net.WebUtility.HtmlEncode(text[pos..m.Index]));
+            }
+
+            if (m.Groups[1].Success)
+            {
+                var inner = System.Net.WebUtility.HtmlEncode(m.Groups[1].Value);
+                sb.Append($"<del class=\"strike-text\">{inner}</del>");
+            }
+            else if (m.Groups[2].Success)
+            {
+                // Strip any legacy [IMG: ...] marker cleanly so raw references never clutter extracted cells.
+            }
+
+            pos = m.Index + m.Length;
+        }
+
+        if (pos < text.Length)
+        {
+            sb.Append(System.Net.WebUtility.HtmlEncode(text[pos..]));
+        }
+
+        return new Microsoft.AspNetCore.Html.HtmlString(sb.ToString());
     }
 
-    // Build normalized CSV rows once per page so preview, strikethroughs tab, and export match
+    Microsoft.AspNetCore.Html.IHtmlContent RenderCellWithImages(
+        string? text,
+        PdfSolverMvc.Models.PdfPageContent? page,
+        int rowIdx,
+        int displayColIdx,
+        int[]? colMap)
+    {
+        var baseHtml = RenderMarkup(text, page).ToString() ?? string.Empty;
+        if (page?.Images == null || page.Images.Count == 0)
+        {
+            return new Microsoft.AspNetCore.Html.HtmlString(baseHtml);
+        }
+
+        int rawCol = (colMap != null && displayColIdx >= 0 && displayColIdx < colMap.Length) ? colMap[displayColIdx] : displayColIdx;
+        var cellImgs = page.Images
+            .Where(i => i.IsMeaningfulPhoto &&
+                        i.TargetRowIndex == rowIdx &&
+                        i.TargetColIndex == rawCol &&
+                        !string.IsNullOrWhiteSpace(i.RelativeFileName))
+            .ToList();
+        if (cellImgs.Count == 0)
+        {
+            return new Microsoft.AspNetCore.Html.HtmlString(baseHtml);
+        }
+
+        var sb = new System.Text.StringBuilder(baseHtml);
+        foreach (var img in cellImgs)
+        {
+            var imgUrl = Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName }) ?? "#";
+            var title = System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(img.NearbyCaption) ? "Embedded PDF Image" : img.NearbyCaption);
+            if (sb.Length > 0) sb.Append("<br/>");
+            sb.Append($"<a href=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" target=\"_blank\" onclick=\"event.stopPropagation()\" class=\"d-inline-block my-1\" title=\"{title}\">");
+            sb.Append($"<img src=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" alt=\"{title}\" loading=\"lazy\" class=\"border rounded bg-white p-1\" style=\"max-height:54px;max-width:190px;object-fit:contain;\" />");
+            sb.Append("</a>");
+        }
+        return new Microsoft.AspNetCore.Html.HtmlString(sb.ToString());
+    }
+
+    // Build normalized CSV rows once per page keeping columns anchored for real inline images
     var syncedPages = Model.Pages
-        .Select(p => (Page: p, Rows: CsvExportService.BuildNormalizedCsvRows(p)))
+        .Select(p =>
+        {
+            var rws = CsvExportService.BuildNormalizedCsvRows(p, includeImageColumns: true, out var colMap);
+            return (Page: p, Rows: rws, ColMap: colMap);
+        })
         .ToList();
 
     int totalCrossedOutRows = syncedPages.Sum(sp => sp.Rows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c))));
 }
 
 <!-- Document Details Header Card -->
+@if (TempData["Success"] is string okMsg)
+{
+    <div class="alert alert-success alert-dismissible fade show py-2 small mb-3" role="alert">
+        <i class="bi bi-check-circle-fill me-1"></i>@okMsg
+        <button type="button" class="btn-close py-2" data-bs-dismiss="alert"></button>
+    </div>
+}
+@if (TempData["Warning"] is string warnMsg)
+{
+    <div class="alert alert-warning alert-dismissible fade show py-2 small mb-3" role="alert">
+        <i class="bi bi-exclamation-triangle-fill me-1"></i>@warnMsg
+        <button type="button" class="btn-close py-2" data-bs-dismiss="alert"></button>
+    </div>
+}
+
 <section class="lt-details-header-card">
     <div class="lt-breadcrumb-row">
         <a asp-action="Index">List Information</a>
@@ -48,6 +130,9 @@
         <i class="bi bi-file-earmark-pdf-fill text-danger fs-4"></i>
         <h1 class="lt-details-filename">@Model.Document.OriginalFileName</h1>
         <span class="lt-pill-mode">@Model.Document.ExtractionMethod</span>
+        <span class="badge bg-info bg-opacity-10 text-dark border border-info border-opacity-25">
+            <i class="bi bi-wrench-adjustable me-1"></i>Tool: @toolSummary
+        </span>
         <span class="lt-pill-tokens"
               title="In: @Model.Document.InputTokens.ToString("N0") / Out: @Model.Document.OutputTokens.ToString("N0")@(Model.Document.ThinkingTokens > 0 ? $" / Think: {Model.Document.ThinkingTokens:N0}" : "") / Total: @Model.Document.TotalTokens.ToString("N0")">
             <i class="bi @(usedAiModel ? "bi-robot" : "bi-cpu") me-1"></i>@modelBadgeText
@@ -71,6 +156,9 @@
         <a asp-action="ViewFile" asp-route-id="@Model.Document.Id" asp-route-download="true" class="btn btn-lt-outline">
             <i class="bi bi-download me-1"></i>Download PDF
         </a>
+        <button type="button" class="btn btn-lt-outline" data-bs-toggle="modal" data-bs-target="#correctionMemoryModal" id="openCorrectionMemoryBtn">
+            <i class="bi bi-journal-check me-1"></i>Correction Memory (@Model.CorrectionRules.Count)
+        </button>
         <a asp-action="Upload" class="btn btn-lt-royal">
             <i class="bi bi-cloud-arrow-up me-1"></i>Upload Another
         </a>
@@ -96,6 +184,12 @@
             <button class="nav-link" id="struck-tab" data-bs-toggle="tab" data-bs-target="#struck-pane" type="button" role="tab">
                 <i class="bi bi-type-strikethrough"></i>
                 <span>Strikethroughs (@totalCrossedOutRows)</span>
+            </button>
+        </li>
+        <li class="nav-item" role="presentation">
+            <button class="nav-link" id="images-tab" data-bs-toggle="tab" data-bs-target="#images-pane" type="button" role="tab">
+                <i class="bi bi-images"></i>
+                <span>Extracted Images (@totalImages)</span>
             </button>
         </li>
         <li class="nav-item" role="presentation">
@@ -132,16 +226,20 @@
             {
                 var p = item.Page;
                 var csvRows = item.Rows;
+                var colMap = item.ColMap;
                 var headerRow = csvRows.Count > 0 ? csvRows[0] : new List<string>();
                 int descColIdx = headerRow.FindIndex(h => h.Contains("description", StringComparison.OrdinalIgnoreCase));
                 int pageStruckCount = csvRows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c)));
-                bool isVerified = csvRows.Count > 0 && p.WordCount > 0 && (!p.OcrConfidence.HasValue || p.OcrConfidence.Value >= 0.70f);
+                bool isVerified = csvRows.Count > 0 && p.WordCount > 0;
 
                 <div class="lt-studio-card mb-4 overflow-hidden">
                     <div class="card-header bg-white py-3 px-4 d-flex flex-wrap justify-content-between align-items-center gap-2 border-bottom">
                         <span class="fw-bold text-dark fs-6">Page @p.PageNumber &mdash; Column-Aligned Grid</span>
                         <div class="d-flex flex-wrap align-items-center gap-2 small">
                             <span class="badge bg-dark text-white">@p.ExtractionType</span>
+                            <span class="badge bg-info bg-opacity-10 text-dark border border-info border-opacity-25">
+                                <i class="bi bi-wrench-adjustable me-1"></i>@p.GetToolName(modelUsed)
+                            </span>
                             <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
                                 @pageStruckCount strikethroughs
                             </span>
@@ -176,7 +274,13 @@
                                     <tr>
                                         @for (int cIdx = 0; cIdx < headerRow.Count; cIdx++)
                                         {
-                                            <th class="@(cIdx == descColIdx ? "col-desc" : "")">@RenderMarkup(headerRow[cIdx])</th>
+                                            var hText = headerRow[cIdx];
+                                            <th class="@(cIdx == descColIdx ? "col-desc" : "") lt-cm-cell"
+                                                role="button"
+                                                title="Click to edit or save a Correction Memory rule"
+                                                data-cell-raw="@hText"
+                                                data-cell-col="@hText.Replace("~~", "").Trim()"
+                                                data-is-header="true">@RenderCellWithImages(hText, p, 0, cIdx, colMap)</th>
                                         }
                                     </tr>
                                 </thead>
@@ -192,9 +296,15 @@
                                         @for (int cIdx = 0; cIdx < row.Count; cIdx++)
                                         {
                                             var rawCell = row[cIdx];
+                                            var colHdr = cIdx < headerRow.Count ? headerRow[cIdx].Replace("~~", "").Trim() : string.Empty;
                                             bool isCellStruck = IsEntirelyStruck(rawCell);
-                                            var classes = $"{(isCellStruck ? "struck-cell" : "")} {(cIdx == descColIdx ? "col-desc" : "")}".Trim();
-                                            <td class="@classes">@RenderMarkup(rawCell)</td>
+                                            var classes = $"{(isCellStruck ? "struck-cell" : "")} {(cIdx == descColIdx ? "col-desc" : "")} lt-cm-cell".Trim();
+                                            <td class="@classes"
+                                                role="button"
+                                                title="Click to fix or save a Correction Memory rule"
+                                                data-cell-raw="@rawCell"
+                                                data-cell-col="@colHdr"
+                                                data-is-header="false">@RenderCellWithImages(rawCell, p, rIdx, cIdx, colMap)</td>
                                         }
                                     </tr>
                                 }
@@ -225,6 +335,7 @@
             {
                 var p = item.Page;
                 var csvRows = item.Rows;
+                var colMap = item.ColMap;
                 var struckRows = csvRows.Skip(1).Where(r => r.Any(c => HasStrikethrough(c))).ToList();
                 if (!struckRows.Any()) continue;
                 var headerRow = csvRows.Count > 0 ? csvRows[0] : new List<string>();
@@ -271,11 +382,189 @@
         }
     </div>
 
-    <!-- 4. Original PDF Viewer Tab -->
+    <!-- 4. Extracted Images Tab -->
+    <div class="tab-pane fade" id="images-pane" role="tabpanel">
+        @if (totalImages == 0)
+        {
+            <div class="lt-studio-card p-4 text-muted">
+                No separate embedded raster images were detected in this PDF. Vector-drawn schematics remain part of the page graphics and can be viewed in the <strong>Original PDF Viewer</strong> tab.
+            </div>
+        }
+        else
+        {
+            <div class="row g-3">
+                @foreach (var p in Model.Pages)
+                {
+                    if (p.Images == null) continue;
+                    foreach (var img in p.Images)
+                    {
+                        <div class="col-md-6 col-lg-4">
+                            <div class="lt-studio-card h-100 overflow-hidden d-flex flex-column">
+                                <div class="card-header bg-white py-2 px-3 d-flex justify-content-between align-items-center small border-bottom">
+                                    <span class="fw-bold">@img.ImageId <span class="text-muted fw-normal">(Page @img.PageNumber)</span></span>
+                                    <span class="badge bg-light text-dark border">@img.WidthPx &times; @img.HeightPx px</span>
+                                </div>
+                                <div class="card-body p-3 d-flex flex-column justify-content-between text-center flex-grow-1">
+                                    <div class="p-3 border rounded bg-light mb-3 d-flex align-items-center justify-content-center" style="min-height: 170px;">
+                                        <img src="@Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName })"
+                                             alt="@img.ImageId"
+                                             loading="lazy"
+                                             class="img-fluid"
+                                             style="max-height: 220px; object-fit: contain;" />
+                                    </div>
+                                    <div class="text-start small">
+                                        @if (!string.IsNullOrWhiteSpace(img.NearbyCaption))
+                                        {
+                                            <div class="mb-1"><strong>Caption:</strong> @img.NearbyCaption</div>
+                                        }
+                                        <div class="text-muted mb-2">
+                                            <strong>Bounds:</strong> X=@img.BoundsLeft, Y=@img.BoundsBottom, W=@img.BoundsWidth, H=@img.BoundsHeight
+                                            @if (img.TargetRowIndex.HasValue && img.TargetColIndex.HasValue)
+                                            {
+                                                <span class="ms-1 badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
+                                                    Grid R@(img.TargetRowIndex.Value + 1) C@(img.TargetColIndex.Value + 1)
+                                                </span>
+                                            }
+                                        </div>
+                                        <a asp-action="ViewImage"
+                                           asp-route-id="@Model.Document.Id"
+                                           asp-route-fileName="@img.RelativeFileName"
+                                           asp-route-download="true"
+                                           class="btn btn-sm btn-outline-primary w-100 fw-semibold">
+                                            <i class="bi bi-download me-1"></i>Download Image (PNG)
+                                        </a>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    }
+                }
+            </div>
+        }
+    </div>
+
+    <!-- 5. Original PDF Viewer Tab -->
     <div class="tab-pane fade" id="pdf-pane" role="tabpanel">
         <div class="lt-studio-card overflow-hidden" style="height: 78vh;">
             <iframe src="@Url.Action("ViewFile", "Pdf", new { id = Model.Document.Id })"
                     width="100%" height="100%" style="border: none;"></iframe>
+        </div>
+    </div>
+</div>
+
+<!-- Correction Memory Modal -->
+<div class="modal fade" id="correctionMemoryModal" tabindex="-1" aria-labelledby="correctionMemoryModalLabel" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title fw-bold" id="correctionMemoryModalLabel">
+                    <i class="bi bi-journal-check text-primary me-2"></i>Correction Memory (Saved Offline Rules)
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <form asp-action="SaveCorrectionRule" method="post" class="border rounded p-3 bg-light mb-3">
+                    @Html.AntiForgeryToken()
+                    <input type="hidden" name="docId" value="@Model.Document.Id" />
+                    <div class="row g-2">
+                        <div class="col-md-4">
+                            <label class="form-label small fw-semibold mb-1">Rule Type</label>
+                            <select name="ruleType" id="cmRuleType" class="form-select form-select-sm">
+                                <option value="0">Replace Text</option>
+                                <option value="1">Rename Header</option>
+                                <option value="2">Force Plain (Never Strikethrough)</option>
+                                <option value="3">Force Strikethrough</option>
+                                <option value="4">Deleted Row Keyword</option>
+                            </select>
+                        </div>
+                        <div class="col-md-8">
+                            <label class="form-label small fw-semibold mb-1">Column Filter <span class="text-muted fw-normal">(blank = all columns)</span></label>
+                            <input type="text" name="columnFilter" id="cmColFilter" class="form-control form-control-sm" placeholder="e.g. Material, Remarks, or leave blank" />
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label small fw-semibold mb-1">Wrong / Find Text</label>
+                            <input type="text" name="findText" id="cmFindText" class="form-control form-control-sm" required placeholder="Exact text or keyword..." />
+                        </div>
+                        <div class="col-md-6" id="cmReplaceGroup">
+                            <label class="form-label small fw-semibold mb-1">Correct / Replace With</label>
+                            <input type="text" name="replaceWith" id="cmReplaceWith" class="form-control form-control-sm" placeholder="Replacement text..." />
+                        </div>
+                        <div class="col-12 d-flex justify-content-between align-items-center mt-2">
+                            <span class="text-muted small">Applies immediately to this PDF and automatically on all future uploads.</span>
+                            <button type="submit" class="btn btn-sm btn-primary fw-semibold">
+                                <i class="bi bi-plus-circle me-1"></i>Save Rule &amp; Apply
+                            </button>
+                        </div>
+                    </div>
+                </form>
+
+                <div class="d-flex justify-content-between align-items-center mb-2">
+                    <span class="fw-semibold small text-uppercase text-muted">Active &amp; Saved Rules (@Model.CorrectionRules.Count)</span>
+                    <form asp-action="ReapplyCorrections" asp-route-id="@Model.Document.Id" method="post" class="d-inline">
+                        @Html.AntiForgeryToken()
+                        <button type="submit" class="btn btn-sm btn-outline-success fw-semibold">
+                            <i class="bi bi-arrow-repeat me-1"></i>Re-apply Rules to This PDF
+                        </button>
+                    </form>
+                </div>
+
+                @if (!Model.CorrectionRules.Any())
+                {
+                    <div class="text-muted small py-3 text-center">No rules saved yet. Click any table cell or add one above.</div>
+                }
+                else
+                {
+                    <div class="table-responsive border rounded">
+                        <table class="table table-sm table-hover align-middle mb-0 small">
+                            <thead class="table-light">
+                                <tr>
+                                    <th>Type</th>
+                                    <th>Column</th>
+                                    <th>Find &rarr; Replace</th>
+                                    <th class="text-center">Hits</th>
+                                    <th class="text-end">Actions</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var rule in Model.CorrectionRules)
+                                {
+                                    <tr class="@(rule.Enabled ? "" : "opacity-50")">
+                                        <td><span class="badge bg-secondary">@rule.RuleType</span></td>
+                                        <td>@(string.IsNullOrWhiteSpace(rule.ColumnFilter) ? "All" : rule.ColumnFilter)</td>
+                                        <td>
+                                            <code>@rule.FindText</code>
+                                            @if (rule.RuleType is CorrectionRuleType.ReplaceText or CorrectionRuleType.RenameHeader)
+                                            {
+                                                <span class="mx-1">&rarr;</span>
+                                                <code>@(rule.ReplaceWith ?? "")</code>
+                                            }
+                                        </td>
+                                        <td class="text-center"><span class="badge bg-light text-dark border">@rule.HitCount</span></td>
+                                        <td class="text-end text-nowrap">
+                                            <form asp-action="ToggleCorrectionRule" method="post" class="d-inline">
+                                                @Html.AntiForgeryToken()
+                                                <input type="hidden" name="id" value="@rule.Id" />
+                                                <input type="hidden" name="docId" value="@Model.Document.Id" />
+                                                <button type="submit" class="btn btn-xs btn-sm @(rule.Enabled ? "btn-outline-success" : "btn-outline-secondary") py-0 px-2">
+                                                    @(rule.Enabled ? "On" : "Off")
+                                                </button>
+                                            </form>
+                                            <form asp-action="DeleteCorrectionRule" method="post" class="d-inline">
+                                                @Html.AntiForgeryToken()
+                                                <input type="hidden" name="id" value="@rule.Id" />
+                                                <input type="hidden" name="docId" value="@Model.Document.Id" />
+                                                <button type="submit" class="btn btn-xs btn-sm btn-outline-danger py-0 px-2" title="Delete rule">
+                                                    <i class="bi bi-trash"></i>
+                                                </button>
+                                            </form>
+                                        </td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                }
+            </div>
         </div>
     </div>
 </div>
@@ -301,6 +590,35 @@
                         r.style.display = hasStruck ? '' : 'none';
                     }
                 });
+            });
+        });
+
+        const cmRuleSelect = document.getElementById('cmRuleType');
+        const cmReplaceGroup = document.getElementById('cmReplaceGroup');
+        function syncCmReplaceVisibility() {
+            const val = cmRuleSelect?.value;
+            if (cmReplaceGroup) cmReplaceGroup.style.display = (val === '0' || val === '1') ? '' : 'none';
+        }
+        cmRuleSelect?.addEventListener('change', syncCmReplaceVisibility);
+        syncCmReplaceVisibility();
+
+        document.querySelectorAll('.lt-cm-cell').forEach(cell => {
+            cell.addEventListener('click', function () {
+                const raw = (this.getAttribute('data-cell-raw') || '').replace(/~~/g, '').trim();
+                const col = this.getAttribute('data-cell-col') || '';
+                const isHdr = this.getAttribute('data-is-header') === 'true';
+                if (!raw) return;
+
+                if (cmRuleSelect) cmRuleSelect.value = isHdr ? '1' : '0';
+                syncCmReplaceVisibility();
+                document.getElementById('cmColFilter').value = isHdr ? '' : col;
+                document.getElementById('cmFindText').value = raw;
+                document.getElementById('cmReplaceWith').value = raw;
+
+                const modalEl = document.getElementById('correctionMemoryModal');
+                if (modalEl && window.bootstrap) {
+                    bootstrap.Modal.getOrCreateInstance(modalEl).show();
+                }
             });
         });
     </script>

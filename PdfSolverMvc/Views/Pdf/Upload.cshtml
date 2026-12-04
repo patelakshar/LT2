@@ -1,9 +1,13 @@
 @inject Microsoft.Extensions.Configuration.IConfiguration Configuration
 @inject PdfSolverMvc.Services.IGeminiService GeminiService
+@inject PdfSolverMvc.Services.LocalLlmVlmService LocalOllamaService
 @model PdfUploadViewModel
 @{
     ViewData["Title"] = "1. PDF Upload";
-    var modelChainText = string.Join(" → ", GeminiService.ModelChain);
+    var localOllamaModel = LocalOllamaService.ActiveVisionModel;
+    var geminiModelChain = string.Join(" → ", GeminiService.ModelChain);
+    bool geminiReady = GeminiService.IsConfigured;
+    bool ollamaActive = LocalOllamaService.IsEnabled;
 }
 
 <div class="row justify-content-center">
@@ -124,18 +128,29 @@
                             Extraction Mode:
                         </label>
                         <select asp-for="ExtractionMode" class="form-select mode-select-compact" id="modeSelect" aria-label="Extraction Mode">
-                            <option value="1">1) Local Only (PdfPig + OCR)</option>
-                            <option value="2">2) Local + AI (Gemini on issues)</option>
-                            <option value="3">3) AI Only (Gemini only; error if AI fails)</option>
+                            <option value="2">1) Smart Hybrid Auto (Local Fast + Gemini Token Saver)</option>
+                            <option value="3">2) Gemini AI Only (Every Page)</option>
+                            <option value="1">3) Fast Local Only (PdfPig + Python + img2table + RapidOCR ONNX)</option>
+                            <option value="4">4) Run Ollama Local AI (@localOllamaModel Every Page)</option>
                         </select>
+
+                        <div class="form-check form-switch mb-0 ms-1 px-3 py-1 bg-white border rounded-pill d-inline-flex align-items-center gap-2" title="Ollama stays OFF by default until you explicitly toggle it ON here">
+                            <input asp-for="UseOllama" class="form-check-input ms-0" type="checkbox" id="useOllamaSwitch" style="cursor: pointer;" />
+                            <label class="form-check-label small fw-semibold text-dark text-nowrap" for="useOllamaSwitch" style="cursor: pointer; font-size: 12.5px;">
+                                Run Ollama (@localOllamaModel)
+                            </label>
+                            <span class="badge @(ollamaActive ? "bg-success" : "bg-secondary")" id="uploadOllamaStateBadge" style="font-size: 10px;">
+                                @(ollamaActive ? "ON" : "OFF")
+                            </span>
+                        </div>
                     </div>
 
-                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" title="Model order: @modelChainText">
+                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" id="enginePill" title="Active Extraction Engines">
                         <span class="status-pulse-dot" aria-hidden="true"></span>
                         <span class="text-secondary fw-semibold" style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.3px;">Engine:</span>
-                        <strong class="text-dark font-monospace" style="font-size: 12px; color: #0f172a;">@Model.ActiveGeminiModel</strong>
-                        <span class="text-muted border-start ps-2" style="font-size: 11px; color: #64748b;">
-                            (3.8 &rarr; 3.5 &rarr; 3)
+                        <strong class="text-dark font-monospace" id="engineMainLabel" style="font-size: 12px; color: #0f172a;">@Model.ActiveGeminiModel</strong>
+                        <span class="text-muted border-start ps-2" id="engineSubLabel" style="font-size: 11px; color: #64748b;">
+                            @(geminiReady ? "(Gemini Hybrid Ready)" : "(Local Multi-Tool)")
                         </span>
                     </div>
                 </div>
@@ -198,6 +213,65 @@
         const listWrapper = document.getElementById('selectedFilesList');
         const fileItems = document.getElementById('fileItems');
         const modeSelect = document.getElementById('modeSelect');
+        const engineMainLabel = document.getElementById('engineMainLabel');
+        const engineSubLabel = document.getElementById('engineSubLabel');
+        const useOllamaSwitch = document.getElementById('useOllamaSwitch');
+        const uploadOllamaBadge = document.getElementById('uploadOllamaStateBadge');
+        const localModelName = '@localOllamaModel';
+        const geminiChain = '@geminiModelChain';
+        const geminiConfigured = @(geminiReady ? "true" : "false");
+
+        function syncToolIndicator() {
+            if (!modeSelect || !engineMainLabel || !engineSubLabel) return;
+            const val = modeSelect.value;
+            const ollamaOn = useOllamaSwitch ? useOllamaSwitch.checked : false;
+            if (val === '1') {
+                engineMainLabel.textContent = 'PdfPig + Python PyMuPDF + img2table + RapidOCR (ONNX)';
+                engineSubLabel.textContent = '(Zero Cloud / Zero Ollama)';
+            } else if (val === '3') {
+                engineMainLabel.textContent = geminiConfigured ? geminiChain.split(' → ')[0] : 'Gemini Not Configured';
+                engineSubLabel.textContent = `(Cloud AI: ${geminiChain})`;
+            } else if (val === '4') {
+                engineMainLabel.textContent = `Python + Ollama (${localModelName})`;
+                engineSubLabel.textContent = '(On-Demand Local VLM+LLM Every Page)';
+            } else {
+                engineMainLabel.textContent = geminiConfigured
+                    ? `Local Multi-Tool + ${geminiChain.split(' → ')[0]}`
+                    : (ollamaOn ? `Local Multi-Tool + Ollama (${localModelName})` : 'Local Multi-Tool (Zero Ollama)');
+                engineSubLabel.textContent = geminiConfigured
+                    ? '(Token Saver + Optional Ollama)'
+                    : (ollamaOn ? '(Ollama Opted-In)' : '(Ollama Dormant)');
+            }
+        }
+
+        if (useOllamaSwitch) {
+            useOllamaSwitch.addEventListener('change', async () => {
+                const enable = useOllamaSwitch.checked;
+                if (enable && typeof toggleOllamaFromUi === 'function') {
+                    await toggleOllamaFromUi(true);
+                } else if (!enable && typeof toggleOllamaFromUi === 'function') {
+                    await toggleOllamaFromUi(false);
+                }
+                if (uploadOllamaBadge) {
+                    uploadOllamaBadge.className = 'badge ' + (useOllamaSwitch.checked ? 'bg-success' : 'bg-secondary');
+                    uploadOllamaBadge.textContent = useOllamaSwitch.checked ? 'ON' : 'OFF';
+                }
+                syncToolIndicator();
+            });
+        }
+
+        if (modeSelect) {
+            modeSelect.addEventListener('change', async () => {
+                if (modeSelect.value === '4' && useOllamaSwitch && !useOllamaSwitch.checked) {
+                    useOllamaSwitch.checked = true;
+                    if (typeof toggleOllamaFromUi === 'function') {
+                        await toggleOllamaFromUi(true);
+                    }
+                }
+                syncToolIndicator();
+            });
+            syncToolIndicator();
+        }
 
         function renderFiles(files) {
             fileItems.innerHTML = '';

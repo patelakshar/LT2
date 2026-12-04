@@ -28,5 +28,6 @@ public interface IPdfExtractionService
         string? imageOutputDirectory = null,
         string? jobId = null,
         IProgress<(int Page, int Total)>? progress = null,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        bool allowOllama = false);
 }

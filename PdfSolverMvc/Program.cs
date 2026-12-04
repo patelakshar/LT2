@@ -57,13 +57,18 @@ if (!string.IsNullOrWhiteSpace(sqliteBuilder.DataSource) && sqliteBuilder.DataSo
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(connectionString));
 
-builder.Services.AddScoped<IOcrService, OcrService>();
+builder.Services.AddSingleton<OpenCvVerificationService>();
+builder.Services.AddSingleton<PopplerAuditService>();
+builder.Services.AddSingleton<PythonWorkerService>();
+builder.Services.AddSingleton<IPaddleLocalService, PaddleLocalService>();
+builder.Services.AddHttpClient<LocalLlmVlmService>();
 builder.Services.AddHttpClient<IGeminiService, GeminiService>();
 builder.Services.AddScoped<IPdfExtractionService, PdfExtractionService>();
 builder.Services.AddSingleton<ExtractionProgressTracker>();
 builder.Services.AddScoped<ExcelExportService>();
 builder.Services.AddScoped<CsvExportService>();
 builder.Services.AddScoped<ExportService>();
+builder.Services.AddScoped<CorrectionMemoryService>();
 
 var app = builder.Build();
 
@@ -106,6 +111,8 @@ using (var scope = app.Services.CreateScope())
         }
         catch { /* Column may already exist */ }
     }
+
+    CorrectionMemoryService.EnsureSchemaAndSeed(db);
 }
 
 var configuredUploadFolder = app.Configuration["Storage:UploadFolder"] ?? "UploadedPdfs";

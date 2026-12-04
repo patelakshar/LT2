@@ -19,7 +19,8 @@ public static class PdfPigGridExtractor
         IReadOnlyList<Letter> letters,
         out string alignedText,
         out List<List<string>> tableRows,
-        out string? diagnostics)
+        out string? diagnostics,
+        IReadOnlyList<PdfPigStrikethroughService.StrikeSegment>? extraStrikeSegments = null)
     {
         alignedText = string.Empty;
         tableRows = new List<List<string>>();
@@ -30,7 +31,17 @@ public static class PdfPigGridExtractor
             return false;
         }
 
-        PdfPigStrikethroughService.ExtractGridLineCandidates(page, letters, out var rowLines, out var colLines, out _);
+        var datasheetStrikes = PdfPigStrikethroughService.CollectAllStrikeSegments(page);
+        if (extraStrikeSegments is { Count: > 0 })
+        {
+            MergeMissingStrikeSegments(datasheetStrikes, extraStrikeSegments);
+        }
+        if (PdfDatasheetExtractor.TryExtractFormDatasheet(page, letters, datasheetStrikes, out alignedText, out tableRows, out diagnostics))
+        {
+            return true;
+        }
+
+        PdfPigStrikethroughService.ExtractGridLineCandidates(page, letters, out var rowLines, out var colLines, out var verticalSegments);
 
         if (rowLines.Count < 4 || colLines.Count < 3)
         {
@@ -40,10 +51,14 @@ public static class PdfPigGridExtractor
         // Collect strike segments, excluding table borders and full-table-width gridlines
         double detectedTableWidth = colLines[^1] - colLines[0];
         var strikeSegments = PdfPigStrikethroughService.CollectAllStrikeSegments(page, rowLines, detectedTableWidth);
+        if (extraStrikeSegments is { Count: > 0 })
+        {
+            MergeMissingStrikeSegments(strikeSegments, extraStrikeSegments, rowLines);
+        }
 
         // Character-level glyph strikethrough check with vertical column and horizontal row isolation
         var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(letters, strikeSegments, colLines, rowLines);
-        var allWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs, colLines);
+        var allWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs, colLines, verticalSegments);
 
         double tableTop = rowLines[0];
         double tableBottom = rowLines[^1];
@@ -121,33 +136,35 @@ public static class PdfPigGridExtractor
             for (int c = 0; c < numCols - 1; c++)
             {
                 double boundaryX = colLines[c + 1];
-                // Check if any word straddles boundaryX or if upper words span across column c and column c+1
-                var wordsInPair = upperHeaderWords.Where(w => w.Left >= colLines[c] - 2.0 && w.Right <= colLines[c + 2] + 2.0).ToList();
-                bool crossesBoundary = wordsInPair.Any(w => w.Left < boundaryX - 1.0 && w.Right > boundaryX + 1.0) ||
-                                       (wordsInPair.Any(w => (w.Left + w.Right) / 2.0 < boundaryX) &&
-                                        wordsInPair.Any(w => (w.Left + w.Right) / 2.0 >= boundaryX));
+                var wordsInPair = upperHeaderWords
+                    .Where(w => w.Left >= colLines[c] && w.Right <= colLines[c + 2])
+                    .ToList();
+                bool hasStraddlingWord = wordsInPair.Any(w => w.Left < boundaryX - 0.5 && w.Right > boundaryX + 0.5);
 
-                // Specifically detect Design Temp (°C) or multi-column parent headers spanning sub-columns (e.g. Min/Max)
+                var lowerWordsC = headerWords.Where(w => (w.Bottom + w.Top) / 2.0 < hMid &&
+                                                         (w.Left + w.Right) / 2.0 >= colLines[c] &&
+                                                         (w.Left + w.Right) / 2.0 < boundaryX).ToList();
+                var lowerWordsC1 = headerWords.Where(w => (w.Bottom + w.Top) / 2.0 < hMid &&
+                                                          (w.Left + w.Right) / 2.0 >= boundaryX &&
+                                                          (w.Left + w.Right) / 2.0 < colLines[c + 2]).ToList();
+
+                string subC = PdfPigStrikethroughService.FormatCellWords(lowerWordsC);
+                string subC1 = PdfPigStrikethroughService.FormatCellWords(lowerWordsC1);
+                bool isMinMaxPair = subC.Contains("Min", StringComparison.OrdinalIgnoreCase) &&
+                                    subC1.Contains("Max", StringComparison.OrdinalIgnoreCase);
+
+                if (!hasStraddlingWord && !isMinMaxPair) continue;
+
                 string parentCandidate = PdfPigStrikethroughService.FormatCellWords(wordsInPair);
-                if (crossesBoundary && (parentCandidate.Contains("Design", StringComparison.OrdinalIgnoreCase) ||
-                                        parentCandidate.Contains("Temp", StringComparison.OrdinalIgnoreCase) ||
-                                        parentCandidate.Contains("Pressure", StringComparison.OrdinalIgnoreCase)))
+                if (parentCandidate.Contains("Design", StringComparison.OrdinalIgnoreCase) ||
+                    parentCandidate.Contains("Temp", StringComparison.OrdinalIgnoreCase) ||
+                    parentCandidate.Contains("Pressure", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Both sub-columns must have lower-tier headers (e.g., Min and Max)
-                    var lowerWordsC = headerWords.Where(w => (w.Bottom + w.Top) / 2.0 < hMid &&
-                                                             (w.Left + w.Right) / 2.0 >= colLines[c] &&
-                                                             (w.Left + w.Right) / 2.0 < boundaryX).ToList();
-                    var lowerWordsC1 = headerWords.Where(w => (w.Bottom + w.Top) / 2.0 < hMid &&
-                                                              (w.Left + w.Right) / 2.0 >= boundaryX &&
-                                                              (w.Left + w.Right) / 2.0 < colLines[c + 2]).ToList();
-
-                    string subC = PdfPigStrikethroughService.FormatCellWords(lowerWordsC);
-                    string subC1 = PdfPigStrikethroughService.FormatCellWords(lowerWordsC1);
-
                     if (!string.IsNullOrWhiteSpace(subC) && !string.IsNullOrWhiteSpace(subC1))
                     {
                         headerCells[c] = PdfPigStrikethroughService.NormalizeCellText($"{parentCandidate} {subC}".Trim());
                         headerCells[c + 1] = PdfPigStrikethroughService.NormalizeCellText($"{parentCandidate} {subC1}".Trim());
+                        c++;
                     }
                 }
             }
@@ -185,26 +202,31 @@ public static class PdfPigGridExtractor
 
             if (rowWords.Count == 0) continue;
 
-            var cellWordLists = Enumerable.Range(0, numCols)
-                .Select(_ => new List<PdfPigStrikethroughService.WordBox>())
-                .ToList();
-
-            foreach (var rw in rowWords)
+            // Split tall unruled multi-row blocks (e.g. datasheet sections with sequential numbered lines 26..39, 43..63)
+            var subRowWordSlices = TrySplitUnruledMultiRowBand(rowWords, yTop - yBot, numCols, ResolveColIndex);
+            foreach (var sliceWords in subRowWordSlices)
             {
-                double cx = (rw.Left + rw.Right) / 2.0;
-                int col = ResolveColIndex(cx);
-                cellWordLists[col].Add(rw);
-                assignedWords.Add(rw);
-            }
+                var cellWordLists = Enumerable.Range(0, numCols)
+                    .Select(_ => new List<PdfPigStrikethroughService.WordBox>())
+                    .ToList();
 
-            var cells = cellWordLists
-                .Select(PdfPigStrikethroughService.FormatCellWords)
-                .ToList();
+                foreach (var rw in sliceWords.Words)
+                {
+                    double cx = (rw.Left + rw.Right) / 2.0;
+                    int col = ResolveColIndex(cx);
+                    cellWordLists[col].Add(rw);
+                    assignedWords.Add(rw);
+                }
 
-            if (cells.Any(s => !string.IsNullOrWhiteSpace(s)))
-            {
-                extractedGrid.Add(cells);
-                rowBands.Add((yTop, yBot, cellWordLists));
+                var cells = cellWordLists
+                    .Select(PdfPigStrikethroughService.FormatCellWords)
+                    .ToList();
+
+                if (cells.Any(s => !string.IsNullOrWhiteSpace(s)))
+                {
+                    extractedGrid.Add(cells);
+                    rowBands.Add((sliceWords.Top, sliceWords.Bot, cellWordLists));
+                }
             }
         }
 
@@ -301,6 +323,45 @@ public static class PdfPigGridExtractor
             }
         }
 
+        // Reject outer-frame / cover / title-box false positives and coarse <=10 col frames trapping a 2-zone split page.
+        int bodyWordCount = allWords.Count(w =>
+            w.Bottom < page.Height * 0.935 && w.Top > page.Height * 0.065);
+        int maxPopulatedInAnyRow = extractedGrid.Count > 0
+            ? extractedGrid.Max(r => r.Count(c => !string.IsNullOrWhiteSpace(c)))
+            : 0;
+        if (maxCols < 2 || extractedGrid.Count < 2 ||
+            (bodyWordCount >= 25 && tableWords.Count < bodyWordCount * 0.35) ||
+            (bodyWordCount < 45 && extractedGrid.Count <= 5 && maxCols >= 3 && maxPopulatedInAnyRow <= 2))
+        {
+            return false;
+        }
+
+        if (maxCols <= 10 && page.Width > 0 && bodyWordCount >= 40)
+        {
+            var bodyOnly = allWords
+                .Where(w => w.Bottom < page.Height * 0.91 && w.Top > page.Height * 0.07)
+                .ToList();
+            bool isNotesSheet = bodyOnly.Any(w =>
+                w.Text.Equals("NOTES:", StringComparison.OrdinalIgnoreCase) && w.Left < page.Width * 0.12);
+            if (!isNotesSheet && bodyOnly.Count >= 30)
+            {
+                for (double gx = page.Width * 0.34; gx <= page.Width * 0.64; gx += 4.0)
+                {
+                    if (bodyOnly.Count(w => w.Left < gx && w.Right > gx) == 0)
+                    {
+                        double leftMax = bodyOnly.Where(w => w.Right <= gx).Select(w => w.Right).DefaultIfEmpty(0).Max();
+                        double rightMin = bodyOnly.Where(w => w.Left >= gx).Select(w => w.Left).DefaultIfEmpty(page.Width).Min();
+                        if (rightMin - leftMax >= 8.0 &&
+                            bodyOnly.Count(w => w.Right <= gx) >= 10 &&
+                            bodyOnly.Count(w => w.Left >= gx) >= 10)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
         // 6. Item description horizontal strike/line check before Row-Level Consistency Pass
         int descCol = -1;
         for (int c = 0; c < extractedGrid[0].Count; c++)
@@ -360,5 +421,99 @@ public static class PdfPigGridExtractor
         var metaSuffix = metadataNotes.Count > 0 ? $" {string.Join("; ", metadataNotes)}." : string.Empty;
         diagnostics = $"GridTable extracted: {tableRows.Count} rows, {maxCols} cols. Strikethrough segments: {strikeSegments.Count}. Table words retained: {assignedWords.Count}/{tableWords.Count}.{metaSuffix}";
         return true;
+    }
+
+    private static List<(double Top, double Bot, List<PdfPigStrikethroughService.WordBox> Words)> TrySplitUnruledMultiRowBand(
+        List<PdfPigStrikethroughService.WordBox> rowWords,
+        double bandHeight,
+        int numCols,
+        Func<double, int> resolveCol)
+    {
+        if (rowWords.Count == 0) return new();
+
+        double bandTop = rowWords.Max(w => w.Top);
+        double bandBot = rowWords.Min(w => w.Bottom);
+        if (bandHeight < 24.0 || numCols < 4)
+        {
+            return new() { (bandTop, bandBot, rowWords) };
+        }
+
+        // Detect stacked line numbers in left-most column (col 0) separated vertically
+        var lineNumAnchors = rowWords
+            .Where(w => resolveCol((w.Left + w.Right) / 2.0) == 0 &&
+                        Regex.IsMatch(w.Text.Replace("~~", "").Trim(), @"^\d{1,3}$"))
+            .OrderByDescending(w => (w.Bottom + w.Top) / 2.0)
+            .ToList();
+
+        if (lineNumAnchors.Count < 3)
+        {
+            return new() { (bandTop, bandBot, rowWords) };
+        }
+
+        var distinctAnchorYs = new List<double>();
+        foreach (var anc in lineNumAnchors)
+        {
+            double cy = (anc.Bottom + anc.Top) / 2.0;
+            if (distinctAnchorYs.Count == 0 || Math.Abs(distinctAnchorYs[^1] - cy) >= 5.5)
+            {
+                distinctAnchorYs.Add(cy);
+            }
+        }
+
+        if (distinctAnchorYs.Count < 3)
+        {
+            return new() { (bandTop, bandBot, rowWords) };
+        }
+
+        var buckets = Enumerable.Range(0, distinctAnchorYs.Count)
+            .Select(_ => new List<PdfPigStrikethroughService.WordBox>())
+            .ToList();
+
+        foreach (var w in rowWords)
+        {
+            double wy = (w.Bottom + w.Top) / 2.0;
+            int bestIdx = 0;
+            double bestDist = double.MaxValue;
+            for (int k = 0; k < distinctAnchorYs.Count; k++)
+            {
+                double d = Math.Abs(distinctAnchorYs[k] - wy);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    bestIdx = k;
+                }
+            }
+            buckets[bestIdx].Add(w);
+        }
+
+        return buckets
+            .Where(b => b.Count > 0)
+            .Select(b => (b.Max(w => w.Top), b.Min(w => w.Bottom), b))
+            .ToList();
+    }
+
+    internal static void MergeMissingStrikeSegments(
+        List<PdfPigStrikethroughService.StrikeSegment> target,
+        IReadOnlyList<PdfPigStrikethroughService.StrikeSegment> extras,
+        IReadOnlyList<double>? rowBorders = null)
+    {
+        foreach (var ex in extras)
+        {
+            if (rowBorders != null && rowBorders.Any(by => Math.Abs(by - ex.CenterY) <= 1.2))
+            {
+                continue;
+            }
+            double exWidth = Math.Max(1.0, ex.Right - ex.Left);
+            bool alreadyCovered = target.Any(t =>
+            {
+                if (Math.Abs(t.CenterY - ex.CenterY) > 2.2) return false;
+                double overlap = Math.Max(0.0, Math.Min(t.Right, ex.Right) - Math.Max(t.Left, ex.Left));
+                return overlap >= 0.55 * exWidth;
+            });
+            if (!alreadyCovered)
+            {
+                target.Add(ex);
+            }
+        }
     }
 }

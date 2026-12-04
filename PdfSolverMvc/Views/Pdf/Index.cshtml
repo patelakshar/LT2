@@ -6,7 +6,7 @@
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
     <div>
         <h2 class="h4 fw-bold mb-1">Uploaded PDFs &amp; Extracted Registry</h2>
-        <p class="text-muted small mb-0">Inspect extracted grids, embedded images/logos, OCR diagnostics, and original documents.</p>
+        <p class="text-muted small mb-0">Inspect extracted grids, embedded images/logos, and original documents.</p>
     </div>
     <div class="d-flex gap-2">
         @if (Model.TotalFiles > 0)
@@ -56,8 +56,8 @@
         <div class="card lt-kpi-card p-3" style="border-left-color: #f59e0b;">
             <div class="d-flex justify-content-between align-items-center">
                 <div>
-                    <div class="text-muted small fw-semibold text-uppercase">OCR Processed</div>
-                    <div class="fs-2 fw-bold text-dark">@Model.OcrProcessedCount</div>
+                    <div class="text-muted small fw-semibold text-uppercase">AI Processed</div>
+                    <div class="fs-2 fw-bold text-dark">@Model.AiProcessedCount</div>
                 </div>
                 <div class="bg-warning bg-opacity-10 text-warning rounded-3 p-3">
                     <i class="bi bi-upc-scan fs-4"></i>
@@ -79,10 +79,12 @@
         <div class="col-md-3">
             <select name="filterStatus" class="form-select">
                 <option value="All" selected="@(Model.FilterStatus == "All")">All Methods / Status</option>
-                <option value="DirectText" selected="@(Model.FilterStatus == "DirectText")">Direct Text</option>
-                <option value="OcrFallback" selected="@(Model.FilterStatus == "OcrFallback")">OCR Fallback</option>
-                <option value="HybridOcr" selected="@(Model.FilterStatus == "HybridOcr")">Hybrid OCR</option>
-                <option value="PartialOcrNeeded" selected="@(Model.FilterStatus == "PartialOcrNeeded")">Needs OCR Data</option>
+                <option value="DirectText" selected="@(Model.FilterStatus == "DirectText")">Direct Text (PdfPig)</option>
+                <option value="PaddleLocal" selected="@(Model.FilterStatus == "PaddleLocal")">Local PaddleOCR</option>
+                <option value="HybridLocal" selected="@(Model.FilterStatus == "HybridLocal")">Hybrid Local</option>
+                <option value="AiExtracted" selected="@(Model.FilterStatus == "AiExtracted")">AI Extracted</option>
+                <option value="HybridAi" selected="@(Model.FilterStatus == "HybridAi")">Hybrid AI</option>
+                <option value="PartialScanned" selected="@(Model.FilterStatus == "PartialScanned")">Scanned (Needs AI)</option>
             </select>
         </div>
         <div class="col-md-3 d-flex gap-2">
@@ -101,7 +103,7 @@
                     <th>Pages</th>
                     <th>Size</th>
                     <th>Extraction</th>
-                    <th>Model &amp; Tokens</th>
+                    <th>Tool &amp; Tokens</th>
                     <th>Uploaded (UTC)</th>
                     <th class="text-end">Actions</th>
                 </tr>
@@ -138,18 +140,21 @@
                             </td>
                             <td>
                                 @{
-                                    var isLocal = string.IsNullOrWhiteSpace(doc.ModelUsed) || doc.ModelUsed.StartsWith("Local", StringComparison.OrdinalIgnoreCase);
-                                    var modelShort = isLocal ? "Local" : doc.ModelUsed;
+                                    var toolSummary = doc.GetToolSummary();
+                                    var isLocal = !toolSummary.Contains("Gemini", StringComparison.OrdinalIgnoreCase);
                                 }
-                                <span class="badge @(isLocal ? "bg-light text-secondary border" : "bg-info bg-opacity-10 text-primary border border-info border-opacity-25")"
-                                      title="Model: @(string.IsNullOrWhiteSpace(doc.ModelUsed) ? "Local (PdfPig)" : doc.ModelUsed) | In: @doc.InputTokens.ToString("N0") / Out: @doc.OutputTokens.ToString("N0") / Total: @doc.TotalTokens.ToString("N0")">
-                                    <i class="bi @(isLocal ? "bi-cpu" : "bi-robot") me-1"></i>@modelShort &bull; @doc.TotalTokens.ToString("N0") tokens
+                                <span class="badge @(isLocal ? "bg-light text-dark border" : "bg-info bg-opacity-10 text-primary border border-info border-opacity-25")"
+                                      title="Tool: @toolSummary | Model: @doc.ModelUsed | In: @doc.InputTokens.ToString("N0") / Out: @doc.OutputTokens.ToString("N0") / Total: @doc.TotalTokens.ToString("N0")">
+                                    <i class="bi @(isLocal ? "bi-cpu" : "bi-robot") me-1"></i>@toolSummary &bull; @doc.TotalTokens.ToString("N0") tokens
                                 </span>
                             </td>
                             <td class="small text-muted">@doc.UploadedAtUtc.ToString("yyyy-MM-dd HH:mm")</td>
-                            <td class="text-end">
+                            <td class="text-end text-nowrap">
                                 <a asp-action="Details" asp-route-id="@doc.Id" class="btn btn-sm btn-primary fw-semibold">
                                     <i class="bi bi-eye me-1"></i>View Content
+                                </a>
+                                <a asp-action="ExportCsv" asp-route-id="@doc.Id" class="btn btn-sm btn-success fw-semibold" title="Download Extracted CSV">
+                                    <i class="bi bi-file-earmark-spreadsheet me-1"></i>CSV
                                 </a>
                                 <a asp-action="ViewFile" asp-route-id="@doc.Id" asp-route-download="true" class="btn btn-sm btn-outline-secondary" title="Download PDF">
                                     <i class="bi bi-download"></i>

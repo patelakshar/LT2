@@ -14,6 +14,12 @@ public class CsvExportService
 
     public static List<List<string>> BuildNormalizedCsvRows(PdfPageContent page)
     {
+        return BuildNormalizedCsvRows(page, includeImageColumns: false, out _);
+    }
+
+    public static List<List<string>> BuildNormalizedCsvRows(PdfPageContent page, bool includeImageColumns, out int[] columnMap)
+    {
+        columnMap = Array.Empty<int>();
         if (page == null) return new List<List<string>>();
 
         List<List<string>> rows;
@@ -135,8 +141,7 @@ public class CsvExportService
                         }
 
                         var normCell = NormalizeForMatch(cell);
-                        if (matchedLine.StruckTokens.Contains(normCell) ||
-                            matchedLine.StruckTokens.Any(st => normCell.Length >= 3 && st.Contains(normCell, StringComparison.OrdinalIgnoreCase)))
+                        if (matchedLine.StruckTokens.Contains(normCell))
                         {
                             row[c] = $"~~{cell.Trim()}~~";
                         }
@@ -157,7 +162,10 @@ public class CsvExportService
             }
         }
 
-        return TrimEmptySpacerColumns(rows);
+        var keepImageCols = includeImageColumns && page.Images != null
+            ? page.Images.Where(i => i.IsMeaningfulPhoto && i.TargetColIndex.HasValue).Select(i => i.TargetColIndex!.Value).ToHashSet()
+            : null;
+        return TrimEmptySpacerColumns(rows, keepImageCols, out columnMap);
     }
 
     private static string NormalizeForMatch(string text)
@@ -224,21 +232,35 @@ public class CsvExportService
         return $"\"{text.Replace("\"", "\"\"")}\"";
     }
 
-    private static List<List<string>> TrimEmptySpacerColumns(List<List<string>> rows)
+    private static List<List<string>> TrimEmptySpacerColumns(List<List<string>> rows, HashSet<int>? keepColumns, out int[] columnMap)
     {
-        if (rows.Count == 0) return rows;
+        if (rows.Count == 0)
+        {
+            columnMap = Array.Empty<int>();
+            return rows;
+        }
         int maxCols = rows.Max(r => r?.Count ?? 0);
-        if (maxCols <= 1) return rows;
+        if (maxCols <= 1)
+        {
+            columnMap = maxCols == 1 ? new[] { 0 } : Array.Empty<int>();
+            return rows;
+        }
 
         var activeCols = new List<int>(maxCols);
         for (int c = 0; c < maxCols; c++)
         {
-            bool hasContent = rows.Any(r => r != null && c < r.Count && !string.IsNullOrWhiteSpace(r[c]));
+            bool hasContent = rows.Any(r => r != null && c < r.Count && !string.IsNullOrWhiteSpace(r[c])) ||
+                              (keepColumns != null && keepColumns.Contains(c));
             if (hasContent) activeCols.Add(c);
         }
 
-        if (activeCols.Count == maxCols || activeCols.Count == 0) return rows;
+        if (activeCols.Count == maxCols || activeCols.Count == 0)
+        {
+            columnMap = Enumerable.Range(0, maxCols).ToArray();
+            return rows;
+        }
 
+        columnMap = activeCols.ToArray();
         return rows
             .Select(r => activeCols.Select(c => (r != null && c < r.Count) ? r[c] : string.Empty).ToList())
             .ToList();

@@ -85,8 +85,9 @@ public static class PdfGridExtractor
         IReadOnlyList<Letter> letters,
         out string alignedText,
         out List<List<string>> tableRows,
-        out string? diagnostics)
+        out string? diagnostics,
+        IReadOnlyList<PdfPigStrikethroughService.StrikeSegment>? extraStrikeSegments = null)
     {
-        return PdfPigGridExtractor.TryExtractGridTable(page, letters, out alignedText, out tableRows, out diagnostics);
+        return PdfPigGridExtractor.TryExtractGridTable(page, letters, out alignedText, out tableRows, out diagnostics, extraStrikeSegments);
     }
 }

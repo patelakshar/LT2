@@ -19,6 +19,8 @@ public class PdfController : Controller
     private readonly ExcelExportService _excelExportService;
     private readonly ExportService _exportService;
     private readonly IGeminiService? _geminiService;
+    private readonly CorrectionMemoryService? _correctionMemory;
+    private readonly LocalLlmVlmService? _localLlmVlmService;
 
     public PdfController(
         AppDbContext db,
@@ -28,7 +30,9 @@ public class PdfController : Controller
         ExtractionProgressTracker progressTracker,
         ExcelExportService excelExportService,
         IGeminiService? geminiService = null,
-        ExportService? exportService = null)
+        ExportService? exportService = null,
+        CorrectionMemoryService? correctionMemory = null,
+        LocalLlmVlmService? localLlmVlmService = null)
     {
         _db = db;
         _extractionService = extractionService;
@@ -38,11 +42,20 @@ public class PdfController : Controller
         _excelExportService = excelExportService;
         _exportService = exportService ?? new ExportService();
         _geminiService = geminiService;
+        _correctionMemory = correctionMemory;
+        _localLlmVlmService = localLlmVlmService;
     }
 
     private string GetActiveModelName()
     {
-        return _geminiService?.ActiveModel ?? (_configuration["Gemini:Model"] ?? "gemini-3.8-flash");
+        if (_geminiService is { IsConfigured: true })
+        {
+            return _geminiService.ActiveModel;
+        }
+        var ollamaModel = _localLlmVlmService?.ActiveVisionModel ?? (_configuration["Ollama:VisionModel"] ?? "qwen2.5vl:3b");
+        return (_localLlmVlmService?.IsEnabled ?? false)
+            ? $"Python + Ollama ({ollamaModel})"
+            : "Local Deterministic";
     }
 
     private string GetUploadFolder()
@@ -92,10 +105,51 @@ public class PdfController : Controller
     [HttpGet]
     public IActionResult Upload()
     {
+        bool ollamaOn = _localLlmVlmService?.IsEnabled ?? false;
         return View(new PdfUploadViewModel
         {
             ActiveGeminiModel = GetActiveModelName(),
-            ExtractionMode = ExtractionMode.TokenSaver
+            ExtractionMode = ExtractionMode.TokenSaver,
+            UseOllama = ollamaOn,
+            OllamaEnabled = ollamaOn
+        });
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ToggleOllama(bool enable, CancellationToken cancellationToken)
+    {
+        if (_localLlmVlmService == null)
+        {
+            return Json(new { enabled = false, reachable = false, modelReady = false, model = "qwen2.5vl:3b", message = "Ollama service is not registered." });
+        }
+
+        if (!enable)
+        {
+            _localLlmVlmService.SetRuntimeEnabled(false);
+            return Json(new
+            {
+                enabled = false,
+                reachable = false,
+                modelReady = false,
+                model = _localLlmVlmService.ActiveVisionModel,
+                activeModelLabel = GetActiveModelName(),
+                message = "Ollama turned OFF (dormant — will not run with extractions)."
+            });
+        }
+
+        var (reachable, modelReady, msg) = await _localLlmVlmService.EnsureRunningAndStatusAsync(startIfStopped: true, cancellationToken);
+        bool active = reachable && modelReady;
+        _localLlmVlmService.SetRuntimeEnabled(active);
+
+        return Json(new
+        {
+            enabled = active,
+            reachable,
+            modelReady,
+            model = _localLlmVlmService.ActiveVisionModel,
+            activeModelLabel = GetActiveModelName(),
+            message = msg
         });
     }
 
@@ -139,6 +193,18 @@ public class PdfController : Controller
 
             var imageFolder = GetImageFolderForStoredFile(storedFileName);
 
+            bool allowOllama = model.UseOllama ||
+                               model.ExtractionMode == ExtractionMode.LocalAi ||
+                               (_localLlmVlmService?.IsEnabled ?? false);
+            if (allowOllama && _localLlmVlmService != null)
+            {
+                var status = await _localLlmVlmService.EnsureRunningAndStatusAsync(startIfStopped: true, cancellationToken);
+                if (status.Reachable && status.ModelReady)
+                {
+                    _localLlmVlmService.SetRuntimeEnabled(true);
+                }
+            }
+
             PdfExtractionResult extraction;
             try
             {
@@ -148,7 +214,8 @@ public class PdfController : Controller
                     imageFolder,
                     jobId,
                     null,
-                    cancellationToken);
+                    cancellationToken,
+                    allowOllama);
             }
             catch
             {
@@ -163,6 +230,13 @@ public class PdfController : Controller
                 continue;
             }
 
+            if (_correctionMemory != null)
+            {
+                await _correctionMemory.ApplyEnabledRulesAsync(extraction.Pages, cancellationToken);
+            }
+
+            var rawText = BuildRawTextFromPages(extraction.Pages, extraction.RawText);
+
             var record = new PdfDocumentRecord
             {
                 OriginalFileName = Path.GetFileName(file.FileName),
@@ -172,7 +246,7 @@ public class PdfController : Controller
                 ExtractionMethod = extraction.ExtractionMethod,
                 Status = extraction.Status,
                 UploadedAtUtc = DateTime.UtcNow,
-                RawExtractedText = extraction.RawText,
+                RawExtractedText = rawText,
                 PageTextsJson = JsonSerializer.Serialize(extraction.Pages),
                 Notes = extraction.Notes,
                 Mode = extraction.Mode,
@@ -254,7 +328,9 @@ public class PdfController : Controller
             FilterStatus = filterStatus ?? "All",
             TotalFiles = allDocs.Count,
             TotalPages = allDocs.Sum(d => d.PageCount),
-            OcrProcessedCount = allDocs.Count(d => d.ExtractionMethod.Contains("Ocr", StringComparison.OrdinalIgnoreCase))
+            AiProcessedCount = allDocs.Count(d =>
+                d.ExtractionMethod.Contains("Ai", StringComparison.OrdinalIgnoreCase) ||
+                !d.ModelUsed.Equals("Local (PdfPig)", StringComparison.OrdinalIgnoreCase))
         };
 
         return View(vm);
@@ -283,7 +359,10 @@ public class PdfController : Controller
         {
             Document = doc,
             Pages = pages,
-            ActiveGeminiModel = doc.ActiveGeminiModel ?? GetActiveModelName()
+            ActiveGeminiModel = doc.ActiveGeminiModel ?? GetActiveModelName(),
+            CorrectionRules = _correctionMemory != null
+                ? await _correctionMemory.GetAllRulesAsync(cancellationToken)
+                : new List<CorrectionRule>()
         };
 
         return View(vm);
@@ -308,7 +387,8 @@ public class PdfController : Controller
             pages = new List<PdfPageContent>();
         }
 
-        var bytes = _excelExportService.ExportToExcel(doc, pages, excludeStruckCells: excludeStruck);
+        var imageFolder = GetImageFolderForStoredFile(doc.StoredFileName);
+        var bytes = _excelExportService.ExportToExcel(doc, pages, excludeStruckCells: excludeStruck, imageFolder: imageFolder);
         var xlsxName = $"{Path.GetFileNameWithoutExtension(doc.OriginalFileName)}_extracted.xlsx";
         return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", xlsxName);
     }
@@ -530,5 +610,114 @@ public class PdfController : Controller
         {
             // Best-effort stale file cleanup
         }
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> SaveCorrectionRule(
+        int docId,
+        CorrectionRuleType ruleType,
+        string? columnFilter,
+        string findText,
+        string? replaceWith,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(findText))
+        {
+            TempData["Warning"] = "Rule text cannot be empty.";
+            return RedirectToAction(nameof(Details), new { id = docId });
+        }
+
+        _db.CorrectionRules.Add(new CorrectionRule
+        {
+            RuleType = ruleType,
+            ColumnFilter = string.IsNullOrWhiteSpace(columnFilter) ? null : columnFilter.Trim(),
+            FindText = findText.Trim(),
+            ReplaceWith = replaceWith,
+            Enabled = true,
+            CreatedAtUtc = DateTime.UtcNow
+        });
+        await _db.SaveChangesAsync(cancellationToken);
+
+        int hits = await ApplyCorrectionsAndSaveDocumentAsync(docId, cancellationToken);
+        TempData["Success"] = $"Saved Correction Memory rule and applied {hits} fix(es) to this document.";
+        return RedirectToAction(nameof(Details), new { id = docId });
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ToggleCorrectionRule(int id, int docId, CancellationToken cancellationToken)
+    {
+        var rule = await _db.CorrectionRules.FirstOrDefaultAsync(r => r.Id == id, cancellationToken);
+        if (rule != null)
+        {
+            rule.Enabled = !rule.Enabled;
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        return RedirectToAction(nameof(Details), new { id = docId });
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> DeleteCorrectionRule(int id, int docId, CancellationToken cancellationToken)
+    {
+        var rule = await _db.CorrectionRules.FirstOrDefaultAsync(r => r.Id == id, cancellationToken);
+        if (rule != null)
+        {
+            _db.CorrectionRules.Remove(rule);
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        return RedirectToAction(nameof(Details), new { id = docId });
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
+    public async Task<IActionResult> ReapplyCorrections(int id, CancellationToken cancellationToken)
+    {
+        int hits = await ApplyCorrectionsAndSaveDocumentAsync(id, cancellationToken);
+        TempData["Success"] = hits > 0
+            ? $"Re-applied Correction Memory rules: {hits} cell(s) updated."
+            : "All enabled Correction Memory rules checked — no further changes needed.";
+        return RedirectToAction(nameof(Details), new { id });
+    }
+
+    private async Task<int> ApplyCorrectionsAndSaveDocumentAsync(int docId, CancellationToken cancellationToken)
+    {
+        if (_correctionMemory == null) return 0;
+
+        var doc = await _db.PdfDocuments.FirstOrDefaultAsync(d => d.Id == docId, cancellationToken);
+        if (doc == null) return 0;
+
+        List<PdfPageContent> pages;
+        try
+        {
+            pages = JsonSerializer.Deserialize<List<PdfPageContent>>(doc.PageTextsJson) ?? new List<PdfPageContent>();
+        }
+        catch
+        {
+            return 0;
+        }
+
+        int hits = await _correctionMemory.ApplyEnabledRulesAsync(pages, cancellationToken);
+        if (hits > 0)
+        {
+            doc.PageTextsJson = JsonSerializer.Serialize(pages);
+            doc.RawExtractedText = BuildRawTextFromPages(pages, doc.RawExtractedText);
+            await _db.SaveChangesAsync(cancellationToken);
+        }
+        return hits;
+    }
+
+    private static string BuildRawTextFromPages(IList<PdfPageContent> pages, string fallbackText)
+    {
+        if (pages == null || pages.Count == 0) return fallbackText;
+        var sb = new StringBuilder();
+        foreach (var p in pages)
+        {
+            sb.AppendLine($"=== PAGE {p.PageNumber} ({p.ExtractionType}) ===");
+            sb.AppendLine(p.Content);
+            sb.AppendLine();
+        }
+        return sb.ToString().Trim();
     }
 }
