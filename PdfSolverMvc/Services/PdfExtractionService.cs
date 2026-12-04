@@ -20,7 +20,6 @@ public class PdfExtractionService : IPdfExtractionService
     private readonly IGeminiService? _geminiService;
     private readonly IPaddleLocalService? _paddleLocalService;
     private readonly OpenCvVerificationService _openCvService;
-    private readonly PopplerAuditService _popplerAuditService;
     private readonly PythonWorkerService _pythonWorkerService;
     private readonly LocalLlmVlmService? _localLlmVlmService;
     private readonly ILogger<PdfExtractionService> _logger;
@@ -32,7 +31,6 @@ public class PdfExtractionService : IPdfExtractionService
         ExtractionProgressTracker? progressTracker = null,
         IPaddleLocalService? paddleLocalService = null,
         OpenCvVerificationService? openCvService = null,
-        PopplerAuditService? popplerAuditService = null,
         PythonWorkerService? pythonWorkerService = null,
         LocalLlmVlmService? localLlmVlmService = null)
     {
@@ -40,7 +38,6 @@ public class PdfExtractionService : IPdfExtractionService
         _progressTracker = progressTracker;
         _paddleLocalService = paddleLocalService;
         _openCvService = openCvService ?? new OpenCvVerificationService();
-        _popplerAuditService = popplerAuditService ?? new PopplerAuditService();
         _pythonWorkerService = pythonWorkerService ?? new PythonWorkerService();
         _localLlmVlmService = localLlmVlmService;
         _logger = logger;
@@ -378,78 +375,83 @@ public class PdfExtractionService : IPdfExtractionService
                 }
                 else
                 {
-                    // On scanned pages, prefer lightweight CPU ONNX (img2table + RapidOCR, ~3-5s) first, then PaddleOCR fallback.
+                    // On scanned pages, run fast CPU ONNX (img2table + RapidOCR, ~3-5s) first;
+                    // if unavailable or sparse (< 8 words), automatically cross-check with built-in Sdcb.PaddleOCR (English V5 + SLANet).
                     PythonWorkerService.PythonPageAudit? pyOcr = _pythonWorkerService.IsAvailable
                         ? await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true, includeOcrTables: true)
                         : null;
-                    if (pyOcr is { Available: true, OcrRows.Count: > 0 } && !string.IsNullOrWhiteSpace(pyOcr.OcrText))
+                    int pyOcrWordCount = pyOcr is { Available: true, OcrRows.Count: > 0 } && !string.IsNullOrWhiteSpace(pyOcr.OcrText)
+                        ? CountWords(pyOcr.OcrText)
+                        : 0;
+
+                    PaddlePageExtractionResult? paddleRes = null;
+                    if ((pyOcrWordCount < 8) && _paddleLocalService != null)
                     {
-                        var ocrContentText = BuildContentFromRows(pyOcr.OcrRows);
+                        paddleRes = await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken);
+                    }
+                    int paddleWordCount = paddleRes is { Success: true } ? CountWords(paddleRes.Text) : 0;
+
+                    if (pyOcrWordCount > 0 && pyOcrWordCount >= paddleWordCount)
+                    {
+                        var ocrContentText = BuildContentFromRows(pyOcr!.OcrRows!);
                         pageContent = new PdfPageContent
                         {
                             PageNumber = page.Number,
                             ExtractionType = "OCR (img2table + RapidOCR)",
                             WordCount = CountWords(ocrContentText),
                             Content = ocrContentText,
-                            TableRows = pyOcr.OcrRows,
+                            TableRows = pyOcr.OcrRows!,
                             RotationDegrees = pageRotation,
-                            ExtractionNotes = $"Extracted {pyOcr.OcrRows.Count} rows offline via img2table + RapidOCR (ONNX CPU)."
+                            ExtractionNotes = $"Extracted {pyOcr.OcrRows!.Count} rows offline via img2table + RapidOCR (ONNX CPU)."
                         };
                         rapidOcrPages++;
                     }
-                    else
+                    else if (paddleRes is { Success: true })
                     {
-                        var paddleRes = _paddleLocalService != null
-                            ? await _paddleLocalService.ExtractPageAsync(pdfFilePath, page.Number - 1, cancellationToken)
-                            : null;
-
-                        if (paddleRes is { Success: true })
+                        pageContent = new PdfPageContent
                         {
+                            PageNumber = page.Number,
+                            ExtractionType = paddleRes.ExtractionType,
+                            WordCount = paddleWordCount,
+                            Content = paddleRes.Text,
+                            TableRows = paddleRes.TableRows,
+                            RotationDegrees = pageRotation,
+                            ExtractionNotes = paddleRes.Message
+                        };
+                        paddlePages++;
+                    }
+                    else if (pythonAudit is { Available: true, WordCount: >= 15 })
+                    {
+                        if (pythonAudit.Tables.Count == 0)
+                        {
+                            pythonAudit = await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true);
+                        }
+                        if (pythonAudit.Tables.Count > 0)
+                        {
+                            var pyRows = FlattenPythonTables(pythonAudit.Tables);
+                            var pyContent = BuildContentFromRows(pyRows);
                             pageContent = new PdfPageContent
                             {
                                 PageNumber = page.Number,
-                                ExtractionType = paddleRes.ExtractionType,
-                                WordCount = CountWords(paddleRes.Text),
-                                Content = paddleRes.Text,
-                                TableRows = paddleRes.TableRows,
+                                ExtractionType = "Python (PyMuPDF + pdfplumber + img2table)",
+                                WordCount = CountWords(pyContent),
+                                Content = pyContent,
+                                TableRows = pyRows,
                                 RotationDegrees = pageRotation,
-                                ExtractionNotes = paddleRes.Message
+                                ExtractionNotes = $"Recovered {pyRows.Count} rows offline via Python pdfplumber/img2table."
                             };
-                            paddlePages++;
-                        }
-                        else if (pythonAudit is { Available: true, WordCount: >= 15 })
-                        {
-                            if (pythonAudit.Tables.Count == 0)
-                            {
-                                pythonAudit = await _pythonWorkerService.AnalyzePageAsync(pdfFilePath, page.Number, cancellationToken, includeTables: true);
-                            }
-                            if (pythonAudit.Tables.Count > 0)
-                            {
-                                var pyRows = FlattenPythonTables(pythonAudit.Tables);
-                                var pyContent = BuildContentFromRows(pyRows);
-                                pageContent = new PdfPageContent
-                                {
-                                    PageNumber = page.Number,
-                                    ExtractionType = "Python (PyMuPDF + pdfplumber + img2table)",
-                                    WordCount = CountWords(pyContent),
-                                    Content = pyContent,
-                                    TableRows = pyRows,
-                                    RotationDegrees = pageRotation,
-                                    ExtractionNotes = $"Recovered {pyRows.Count} rows offline via Python pdfplumber/img2table."
-                                };
-                                vectorPages++;
-                            }
-                            else
-                            {
-                                pageContent = CreateScannedFallbackPage(page, streamWords, pageRotation, paddleRes?.Message);
-                                scannedPages++;
-                            }
+                            vectorPages++;
                         }
                         else
                         {
                             pageContent = CreateScannedFallbackPage(page, streamWords, pageRotation, paddleRes?.Message);
                             scannedPages++;
                         }
+                    }
+                    else
+                    {
+                        pageContent = CreateScannedFallbackPage(page, streamWords, pageRotation, paddleRes?.Message);
+                        scannedPages++;
                     }
 
                     if (!string.IsNullOrWhiteSpace(pageContent.ExtractionNotes) &&
@@ -510,11 +512,6 @@ public class PdfExtractionService : IPdfExtractionService
                                                 !IsTextLikelyGarbled(pageContent.Content) &&
                                                 pageContent.TableRows.Count > 0 &&
                                                 (pythonAudit is not { Available: true, WordCount: > 0 } || pyAuditEval.PyPct >= 96.0);
-                if (verifiedByLocalMultiTool && _popplerAuditService.IsAvailable && mode == ExtractionMode.TokenSaver && !useGemini)
-                {
-                    var popPreCheck = _popplerAuditService.VerifyPage(pdfFilePath, page.Number, pageContent.TableRows);
-                    verifiedByLocalMultiTool = popPreCheck.CoveragePercent >= 96.0;
-                }
 
                 // Ollama stays strictly dormant unless explicitly opted in on UI or config
                 bool useLocalVlm = ollamaAllowed && _localLlmVlmService != null &&
@@ -700,18 +697,6 @@ public class PdfExtractionService : IPdfExtractionService
                                 BoundsHeight = Math.Round(page.Height, 1),
                                 NearbyCaption = $"OpenCV Visual Audit ({cvAnalysis.BlueStrikeCount} blue, {cvAnalysis.RedStrikeCount} red strikes; {cvAnalysis.GridHLineCount}H x {cvAnalysis.GridVLineCount}V grid)"
                             });
-                        }
-                    }
-
-                    if (selectableChars >= MinSelectableCharsPerPage && pageContent.TableRows.Count > 0)
-                    {
-                        var popAudit = _popplerAuditService.VerifyPage(pdfFilePath, page.Number, pageContent.TableRows);
-                        if (popAudit.Available && popAudit.PopplerTokenCount > 0)
-                        {
-                            var missTag = popAudit.MissingSampleTokens.Count > 0
-                                ? $", diff: {string.Join(", ", popAudit.MissingSampleTokens.Take(4))}"
-                                : string.Empty;
-                            multiToolParts.Add($"Poppler pdftotext ({popAudit.CoveragePercent:0.0}% of {popAudit.PopplerTokenCount} words{missTag})");
                         }
                     }
 

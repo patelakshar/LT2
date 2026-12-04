@@ -112,10 +112,14 @@
                         <code class="text-dark fw-semibold">@modelChainText</code>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Python (PyMuPDF + pdfplumber)</span>
+                        <span class="text-muted fw-semibold">Python (PyMuPDF + pdfplumber + RapidOCR)</span>
                         <span class="badge @(pythonReady ? "bg-success" : "bg-warning text-dark")">
                             @(pythonReady ? "Ready (.venv)" : "Not Configured")
                         </span>
+                    </div>
+                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
+                        <span class="text-muted fw-semibold">PaddleOCR (English V5 + SLANet)</span>
+                        <span class="badge bg-success">Built-In Offline Fallback</span>
                     </div>
                     <div class="d-flex justify-content-between align-items-center py-2 border-bottom gap-2">
                         <div>
@@ -137,7 +141,7 @@
                         </div>
                     </div>
                     <div class="pt-3 text-muted">
-                        Vector PDFs extract locally first via <strong>PdfPig + Python + OpenCV + Poppler</strong> (0 AI tokens in Hybrid mode). Cloud <strong>Gemini</strong> handles complex pages when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
+                        Vector PDFs extract locally first via <strong>PdfPig + Python + OpenCV</strong> (0 AI tokens in Hybrid mode), while scanned or complex image pages fall back offline to <strong>img2table + RapidOCR</strong> and built-in <strong>Sdcb.PaddleOCR (SLANet)</strong>. Cloud <strong>Gemini</strong> handles remaining edge cases when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
                     </div>
                 </div>
                 <div class="modal-footer border-top-0">
