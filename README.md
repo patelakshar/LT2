@@ -17,8 +17,8 @@ flowchart LR
 ```
 
 - **Upload**: Drag and drop one or multiple PDFs and click **Upload & Extract**.
-- **My Documents**: View your documents in plain status (**Ready** or **Please Check**) and open or download files anytime.
-- **Document Viewer**: Switch between **Document View**, **Markdown (.md)**, **Crossed-Out Items**, **Images**, and the **Original PDF** side-by-side.
+- **My Documents**: View your documents in clear status (**Ready** or **Please Check**), with **Complexity (`X / 10`)**, **Accuracy (`%`)**, **Tools Used**, and **AI Usage** (`100% Local` or exact page numbers).
+- **Document Viewer**: Switch between **Document View** (with per-page **Tool**, **Complexity**, **Accuracy**, and **AI Used** badges + page filters), **Markdown (.md)**, **Crossed-Out Items**, **Images**, and the **Original PDF** side-by-side.
 
 ---
 

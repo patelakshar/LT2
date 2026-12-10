@@ -4,10 +4,44 @@
 @model PdfDetailsViewModel
 @{
     ViewData["Title"] = Model.Document.OriginalFileName;
+    var modelUsed = !string.IsNullOrWhiteSpace(Model.Document.ModelUsed) ? Model.Document.ModelUsed : "Local (PdfPig)";
     var totalImages = Model.Pages.Sum(p => p.Images?.Count(i => i.IsMeaningfulPhoto) ?? 0);
 
     bool HasStrikethrough(string? text) => !string.IsNullOrEmpty(text) && text.Contains("~~");
     bool IsEntirelyStruck(string? text) => !string.IsNullOrEmpty(text) && text.Trim().StartsWith("~~") && text.Trim().EndsWith("~~") && text.Trim().Length > 4;
+
+    bool IsAiPage(PdfSolverMvc.Models.PdfPageContent pg) =>
+        pg.ExtractionType.StartsWith("AI", StringComparison.OrdinalIgnoreCase) ||
+        pg.GetToolName(modelUsed).Contains("Gemini", StringComparison.OrdinalIgnoreCase);
+
+    int ComputePageComplexity(PdfSolverMvc.Models.PdfPageContent pg)
+    {
+        int score = 1;
+        int maxCols = pg.TableRows.Count > 0 ? pg.TableRows.Max(r => r.Count) : 1;
+        if (maxCols >= 8) score += 2;
+        else if (maxCols >= 3) score += 1;
+
+        if (pg.ExtractionType.Contains("2-Panel", StringComparison.OrdinalIgnoreCase) ||
+            pg.ExtractionType.Contains("Multi-Zone", StringComparison.OrdinalIgnoreCase) ||
+            pg.ExtractionType.Contains("Rotated", StringComparison.OrdinalIgnoreCase))
+            score += 2;
+
+        if (pg.ExtractionType.Contains("OCR", StringComparison.OrdinalIgnoreCase) ||
+            pg.ExtractionType.Contains("Scanned", StringComparison.OrdinalIgnoreCase) ||
+            IsAiPage(pg))
+            score += 2;
+
+        if (pg.TableRows.Any(r => r.Any(c => HasStrikethrough(c))))
+            score += 2;
+
+        if (pg.Images?.Any(i => i.IsMeaningfulPhoto) == true)
+            score += 1;
+
+        if (pg.GroundTruthAvailable && pg.WordAccuracy is < 95.0)
+            score += 1;
+
+        return Math.Clamp(score, 1, 10);
+    }
 
     Microsoft.AspNetCore.Html.IHtmlContent RenderMarkup(string? text, PdfSolverMvc.Models.PdfPageContent? page = null)
     {
@@ -112,7 +146,10 @@
         : syncedPages.Sum(sp => sp.Rows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c))));
 
     int pagesWithImagesCount = Model.Pages.Count(pg => pg.Images?.Any(i => i.IsMeaningfulPhoto) == true);
-    bool isReady = string.Equals(Model.Document.Status, "Processed", StringComparison.OrdinalIgnoreCase);
+    int below95PagesCount = Model.Pages.Count(pg => pg.GroundTruthAvailable && pg.WordAccuracy is < 95.0);
+    var aiUsedPageNumbers = Model.Pages.Where(IsAiPage).Select(p => p.PageNumber).ToList();
+    bool isReady = string.Equals(Model.Document.Status, "Processed", StringComparison.OrdinalIgnoreCase) && below95PagesCount == 0;
+    var comp = Model.ComplexityAssessment;
 }
 
 @if (TempData["Success"] is string okMsg)
@@ -149,7 +186,7 @@
         else
         {
             <span class="badge bg-warning text-dark rounded-pill px-2 py-1">
-                <i class="bi bi-exclamation-circle me-1"></i>Please Check
+                <i class="bi bi-exclamation-circle me-1"></i>@(below95PagesCount > 0 ? $"{below95PagesCount} page(s) to check" : "Please Check")
             </span>
         }
         <span class="lt-pill-tokens">
@@ -197,18 +234,84 @@
     </div>
 </section>
 
+<!-- Transparent Document Summary: Complexity, Accuracy, Tools Used & Where AI Ran -->
+@if (comp != null)
+{
+    var aiPagesPreview = aiUsedPageNumbers.Count > 10
+        ? $"{string.Join(", ", aiUsedPageNumbers.Take(10))}, ... (+{aiUsedPageNumbers.Count - 10} more)"
+        : string.Join(", ", aiUsedPageNumbers);
+    <section class="lt-insights-bar" id="documentInsightsBar">
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 small">
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <span class="badge @comp.BadgeClass rounded-pill px-2 py-1">
+                    <i class="bi bi-speedometer2 me-1"></i>Complexity: <strong>@comp.ScoreOutOf10 / 10</strong>
+                </span>
+                @if (comp.MeasuredWordAccuracy.HasValue)
+                {
+                    <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 rounded-pill px-2 py-1">
+                        <i class="bi bi-check2-all me-1"></i>Word Accuracy: <strong>@comp.MeasuredWordAccuracy.Value.ToString("0.0")%</strong>
+                    </span>
+                }
+                <span class="badge bg-light text-dark border rounded-pill px-2 py-1">
+                    Structure: <strong>@comp.StructuralConfidence.ToString("0.0")%</strong>
+                </span>
+                @if (aiUsedPageNumbers.Count == 0)
+                {
+                    <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 rounded-pill px-2 py-1">
+                        <i class="bi bi-shield-check me-1"></i>AI Not Used &middot; 100% Local (@Model.Document.TotalTokens tokens)
+                    </span>
+                }
+                else
+                {
+                    <span class="badge bg-warning bg-opacity-25 text-dark border border-warning rounded-pill px-2 py-1" title="AI Vision rescued complex pages where local tools dropped text">
+                        <i class="bi bi-stars me-1 text-warning"></i><strong>AI Used (@aiUsedPageNumbers.Count p):</strong> Page @aiPagesPreview
+                        @if (Model.Document.TotalTokens > 0)
+                        {
+                            @: &middot; @Model.Document.TotalTokens.ToString("N0") tokens
+                        }
+                    </span>
+                }
+            </div>
+
+            <div class="dropdown">
+                <button class="btn btn-sm btn-outline-secondary dropdown-toggle py-1 px-2" type="button" data-bs-toggle="dropdown" aria-expanded="false" id="toolsUsedDropdownBtn">
+                    <i class="bi bi-wrench-adjustable me-1 text-primary"></i>Tools Used (@comp.ToolPageCounts.Count)
+                </button>
+                <ul class="dropdown-menu dropdown-menu-end lt-dropdown-menu" style="min-width: 260px;">
+                    <li>
+                        <button type="button" class="dropdown-item js-tool-dropdown-filter fw-semibold text-primary" data-tool-filter="all">
+                            <span><i class="bi bi-collection me-2"></i>Show All Tools (@Model.Pages.Count p)</span>
+                        </button>
+                    </li>
+                    <li><hr class="dropdown-divider my-1" /></li>
+                    @foreach (var kv in comp.ToolPageCounts)
+                    {
+                        <li>
+                            <button type="button" class="dropdown-item js-tool-dropdown-filter" data-tool-filter="@kv.Key">
+                                <span class="text-truncate" style="max-width: 190px;" title="@kv.Key">@kv.Key</span>
+                                <span class="badge bg-light text-dark border">@kv.Value p</span>
+                            </button>
+                        </li>
+                    }
+                </ul>
+            </div>
+        </div>
+    </section>
+}
+
 <div id="detailsLiveProgressBanner" class="alert alert-primary border d-none mb-3 py-2 px-3 small">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
         <div class="d-flex flex-wrap align-items-center gap-2">
             <span class="spinner-border spinner-border-sm text-primary" role="status"></span>
             <strong id="detailsLiveTitle">Working on your document...</strong>
+            <span class="badge bg-primary text-white" id="detailsLiveToolBadge">Initializing...</span>
             <span class="text-dark" id="detailsLivePageText"></span>
         </div>
         <span class="badge bg-dark" id="detailsLiveTimer">00:00</span>
     </div>
 </div>
 
-<!-- Simple Navigation Tabs -->
+<!-- Navigation Tabs & Page Filters -->
 <div class="lt-pill-tabs-bar">
     <div class="lt-tab-scroll">
         <ul class="nav nav-pills lt-tabs flex-nowrap" id="contentTabs" role="tablist">
@@ -249,12 +352,32 @@
     </div>
 
     <div class="d-flex flex-wrap align-items-center gap-2">
-        @if (pagesWithImagesCount > 0)
-        {
-            <div class="btn-group btn-group-sm" role="group" id="pageFilterGroup">
-                <button type="button" class="btn btn-outline-primary active" data-page-filter="all">All Pages</button>
+        <div class="btn-group btn-group-sm" role="group" id="pageFilterGroup">
+            <button type="button" class="btn btn-outline-primary active" data-page-filter="all">All Pages (@Model.Pages.Count)</button>
+            @if (aiUsedPageNumbers.Count > 0)
+            {
+                <button type="button" class="btn btn-outline-warning text-dark" data-page-filter="ai-used">
+                    <i class="bi bi-stars me-1"></i>AI Used (@aiUsedPageNumbers.Count)
+                </button>
+            }
+            @if (pagesWithImagesCount > 0)
+            {
                 <button type="button" class="btn btn-outline-primary" data-page-filter="with-images">With Images (@pagesWithImagesCount)</button>
-            </div>
+            }
+            @if (below95PagesCount > 0)
+            {
+                <button type="button" class="btn btn-outline-danger" data-page-filter="below95">&lt;95% (@below95PagesCount)</button>
+            }
+        </div>
+        @if (comp != null && comp.ToolPageCounts.Count > 1)
+        {
+            <select class="form-select form-select-sm" id="toolPageFilterSelect" style="width: auto; max-width: 210px;" aria-label="Filter pages by tool used">
+                <option value="all">Tool: All (@Model.Pages.Count p)</option>
+                @foreach (var kv in comp.ToolPageCounts)
+                {
+                    <option value="@kv.Key">@kv.Key (@kv.Value p)</option>
+                }
+            </select>
         }
         @if (totalCrossedOutRows > 0)
         {
@@ -313,24 +436,86 @@
                 var colMap = item.ColMap;
                 var headerRow = csvRows.Count > 0 ? csvRows[0] : new List<string>();
                 int descColIdx = headerRow.FindIndex(h => h.Contains("description", StringComparison.OrdinalIgnoreCase));
+                int pageStruckCount = csvRows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c)));
                 var pagePhotos = (p.Images ?? new List<PdfSolverMvc.Models.PdfExtractedImage>())
                     .Where(i => i.IsMeaningfulPhoto && !string.IsNullOrWhiteSpace(i.RelativeFileName))
                     .ToList();
                 var renderedOnPage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                <div class="lt-studio-card mb-4 overflow-hidden lt-page-card" data-has-images="@(pagePhotos.Count > 0 ? "true" : "false")">
+                bool isAiPage = IsAiPage(p);
+                string pageTool = p.GetToolName(modelUsed);
+                int pageComplexity = ComputePageComplexity(p);
+                bool isBelow95 = p.GroundTruthAvailable && p.WordAccuracy is < 95.0;
+                bool isVerified = p.GroundTruthAvailable ? p.WordAccuracy is >= 95.0 : (csvRows.Count > 0 && p.WordCount > 0);
+                var pageCompClass = pageComplexity <= 3
+                    ? "bg-success bg-opacity-10 text-success border border-success border-opacity-25"
+                    : pageComplexity >= 7
+                        ? "bg-danger bg-opacity-10 text-danger border border-danger border-opacity-25"
+                        : "bg-warning text-dark";
+
+                <div class="lt-studio-card mb-4 overflow-hidden lt-page-card @(isAiPage ? "border-warning" : "")"
+                     data-low-acc="@(isBelow95 ? "true" : "false")"
+                     data-has-images="@(pagePhotos.Count > 0 ? "true" : "false")"
+                     data-ai-used="@(isAiPage ? "true" : "false")"
+                     data-tool="@pageTool">
                     <div class="card-header bg-white py-3 px-4 d-flex flex-wrap justify-content-between align-items-center gap-2 border-bottom">
-                        <span class="fw-bold text-dark fs-6">Page @p.PageNumber</span>
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            <span class="fw-bold text-dark fs-6">Page @p.PageNumber</span>
+                            <span class="badge bg-light text-secondary border">@p.ExtractionType</span>
+                        </div>
                         <div class="d-flex flex-wrap align-items-center gap-2 small">
+                            @if (isAiPage)
+                            {
+                                <span class="badge bg-warning text-dark border border-warning fw-semibold">
+                                    <i class="bi bi-stars me-1"></i>AI Used: @pageTool
+                                </span>
+                            }
+                            else
+                            {
+                                <span class="badge bg-info bg-opacity-10 text-dark border border-info border-opacity-25">
+                                    <i class="bi bi-wrench-adjustable me-1 text-primary"></i>Tool: @pageTool
+                                </span>
+                            }
+
+                            <span class="badge @pageCompClass">
+                                Complexity: @pageComplexity / 10
+                            </span>
+
+                            @if (p.GroundTruthAvailable && p.WordAccuracy.HasValue)
+                            {
+                                <span class="badge @(isBelow95 ? "bg-warning bg-opacity-25 text-dark border border-warning" : "bg-success bg-opacity-10 text-success border border-success border-opacity-25")">
+                                    <i class="bi @(isBelow95 ? "bi-exclamation-triangle" : "bi-check-circle-fill") me-1"></i>@p.WordAccuracy.Value.ToString("0.0")% accuracy
+                                </span>
+                            }
+                            else if (isVerified)
+                            {
+                                <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
+                                    <i class="bi bi-check-circle-fill me-1"></i>Verified
+                                </span>
+                            }
+
                             @if (pagePhotos.Count > 0)
                             {
                                 <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
                                     <i class="bi bi-image me-1"></i>@pagePhotos.Count @(pagePhotos.Count == 1 ? "image" : "images")
                                 </span>
                             }
-                            <span class="text-muted">@csvRows.Count @(csvRows.Count == 1 ? "row" : "rows")</span>
+                            @if (pageStruckCount > 0)
+                            {
+                                <span class="badge bg-secondary bg-opacity-10 text-dark border">
+                                    @pageStruckCount crossed-out
+                                </span>
+                            }
+                            <span class="text-muted">@csvRows.Count rows &middot; @p.WordCount words</span>
                         </div>
                     </div>
+
+                    @if (isAiPage && !string.IsNullOrWhiteSpace(p.ExtractionNotes))
+                    {
+                        <div class="px-4 py-2 bg-warning bg-opacity-10 border-bottom small text-dark">
+                            <i class="bi bi-stars text-warning me-1"></i><strong>AI Note:</strong> @p.ExtractionNotes
+                        </div>
+                    }
 
                     @if (csvRows.Count > 0)
                     {
@@ -692,14 +877,53 @@
             }
         };
 
+        function applyCombinedPageFilters() {
+            const activeBtn = document.querySelector('#pageFilterGroup button.active');
+            const mode = activeBtn ? activeBtn.getAttribute('data-page-filter') : 'all';
+            const toolSel = document.getElementById('toolPageFilterSelect');
+            const toolFilter = toolSel ? toolSel.value : 'all';
+
+            document.querySelectorAll('.lt-page-card').forEach(card => {
+                let visible = true;
+                if (mode === 'with-images') {
+                    visible = card.getAttribute('data-has-images') === 'true';
+                } else if (mode === 'below95') {
+                    visible = card.getAttribute('data-low-acc') === 'true';
+                } else if (mode === 'ai-used') {
+                    visible = card.getAttribute('data-ai-used') === 'true';
+                }
+
+                if (visible && toolFilter && toolFilter !== 'all') {
+                    visible = (card.getAttribute('data-tool') || '') === toolFilter;
+                }
+
+                card.style.display = visible ? '' : 'none';
+            });
+        }
+
         document.querySelectorAll('#pageFilterGroup button').forEach(btn => {
             btn.addEventListener('click', function () {
                 document.querySelectorAll('#pageFilterGroup button').forEach(b => b.classList.remove('active'));
                 this.classList.add('active');
-                const mode = this.getAttribute('data-page-filter');
-                document.querySelectorAll('.lt-page-card').forEach(card => {
-                    card.style.display = (mode === 'with-images' && card.getAttribute('data-has-images') !== 'true') ? 'none' : '';
-                });
+                applyCombinedPageFilters();
+            });
+        });
+
+        document.getElementById('toolPageFilterSelect')?.addEventListener('change', applyCombinedPageFilters);
+
+        document.querySelectorAll('.js-tool-dropdown-filter').forEach(btn => {
+            btn.addEventListener('click', function () {
+                const chosenTool = this.getAttribute('data-tool-filter') || 'all';
+                const toolSel = document.getElementById('toolPageFilterSelect');
+                if (toolSel) {
+                    toolSel.value = chosenTool;
+                    applyCombinedPageFilters();
+                } else {
+                    document.querySelectorAll('.lt-page-card').forEach(card => {
+                        card.style.display = (chosenTool === 'all' || (card.getAttribute('data-tool') || '') === chosenTool) ? '' : 'none';
+                    });
+                }
+                document.getElementById('grid-tab')?.click();
             });
         });
 
@@ -769,6 +993,7 @@
 
                 const banner = document.getElementById('detailsLiveProgressBanner');
                 const titleEl = document.getElementById('detailsLiveTitle');
+                const toolEl = document.getElementById('detailsLiveToolBadge');
                 const pageEl = document.getElementById('detailsLivePageText');
                 const timerEl = document.getElementById('detailsLiveTimer');
                 if (titleEl) titleEl.textContent = form.getAttribute('data-job-title') || 'Working...';
@@ -785,6 +1010,7 @@
                         .then(r => r.json())
                         .then(d => {
                             if (!d || !d.found) return;
+                            if (toolEl && d.currentTool) toolEl.textContent = d.currentTool;
                             if (pageEl && d.totalPages > 0) pageEl.textContent = `Page ${d.currentPage} of ${d.totalPages}`;
                             if (d.isComplete) {
                                 clearInterval(pTimer);

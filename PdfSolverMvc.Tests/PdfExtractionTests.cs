@@ -4570,7 +4570,77 @@ public class PdfExtractionTests : IDisposable
 
         Assert.Single(result.Pages);
         Assert.Equal(0, geminiMock.VisionCallCount);
-        Assert.DoesNotContain("Scope", string.Empty);
+        Assert.Contains("Scope", result.Pages[0].Content);
+        Assert.Contains("Bearings", result.Pages[0].Content);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_TokenSaver_PreservesWideBorderedPmsTable_WithZeroGeminiAndZeroRowCollapse()
+    {
+        var py = new PythonWorkerService(NullLogger<PythonWorkerService>.Instance);
+        var tabula = new TabulaJavaService(NullLogger<TabulaJavaService>.Instance);
+        var javaBox = new JavaPdfBoxService(NullLogger<JavaPdfBoxService>.Instance);
+        var rust = new RustWorkerService(NullLogger<RustWorkerService>.Instance);
+        var geminiMock = new CountingGeminiMock();
+
+        var svc = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            geminiService: geminiMock,
+            rustWorkerService: rust,
+            javaPdfBoxService: javaBox,
+            tabulaJavaService: tabula,
+            pythonWorkerService: py);
+
+        // Synthetic 6-column, 12-row bordered engineering spec table (tests collapse guard & quality gate directly in TokenSaver)
+        var pdfPath = Path.Combine(_tempDir, "wide_pms_bordered.pdf");
+        var builder = new PdfDocumentBuilder();
+        var pg = builder.AddPage(PageSize.A4);
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+
+        double[] colXs = { 40, 95, 175, 255, 345, 445, 550 };
+        double topY = 760, rowH = 26;
+        int rowCount = 12;
+        for (int r = 0; r <= rowCount; r++)
+        {
+            double y = topY - r * rowH;
+            pg.DrawLine(new PdfPoint(colXs[0], y), new PdfPoint(colXs[^1], y), 0.75);
+        }
+        foreach (double x in colXs)
+        {
+            pg.DrawLine(new PdfPoint(x, topY), new PdfPoint(x, topY - rowCount * rowH), 0.75);
+        }
+
+        string[] headers = { "Sr", "Class", "Rating", "Std", "Construction", "Trim" };
+        for (int c = 0; c < headers.Length; c++)
+            pg.AddText(headers[c], 8, new PdfPoint(colXs[c] + 4, topY - 17), font);
+
+        for (int r = 1; r < rowCount; r++)
+        {
+            double y = topY - r * rowH - 17;
+            pg.AddText((100 + r).ToString(), 8, new PdfPoint(colXs[0] + 4, y), font);
+            pg.AddText($"110{r}NX", 8, new PdfPoint(colXs[1] + 4, y), font);
+            pg.AddText("150", 8, new PdfPoint(colXs[2] + 4, y), font);
+            pg.AddText("ASTM A105 B7", 8, new PdfPoint(colXs[3] + 4, y), font);
+            pg.AddText("BW RF 150", 8, new PdfPoint(colXs[4] + 4, y), font);
+            pg.AddText("AISI 316", 8, new PdfPoint(colXs[5] + 4, y), font);
+        }
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var res = await svc.ExtractAsync(pdfPath, ExtractionMode.TokenSaver);
+        var p1 = Assert.Single(res.Pages);
+        Assert.Equal(0, geminiMock.VisionCallCount);
+        Assert.True(p1.TableRows.Count >= rowCount, $"Expected >= {rowCount} rows, got {p1.TableRows.Count}");
+
+        // Also verify real 4_PDFsam_Extracted PMS 2_1.pdf when local fixture exists
+        var realPdf4 = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "..", "..", "..", "PDF", "kaa-main", "4_PDFsam_Extracted PMS 2_1.pdf"));
+        if (File.Exists(realPdf4))
+        {
+            var res4 = await svc.ExtractAsync(realPdf4, ExtractionMode.TokenSaver);
+            var p4 = Assert.Single(res4.Pages);
+            Assert.Equal(0, geminiMock.VisionCallCount);
+            Assert.True(p4.TableRows.Count >= 58, $"Expected >= 58 rows on pdf4 (no 37-row collapse), got {p4.TableRows.Count}");
+            Assert.True(p4.WordAccuracy is >= 99.0, $"Expected >= 99% word accuracy on pdf4, got {p4.WordAccuracy}");
+        }
     }
 
     private sealed class CountingGeminiMock : IGeminiService

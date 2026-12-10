@@ -388,8 +388,24 @@ public class PdfExtractionService : IPdfExtractionService
 
                 if (selectableChars >= MinSelectableCharsPerPage)
                 {
+                    // When auto-matching templates (vendorTemplateId == null), extract vector tables first so clean
+                    // Bordered Grids or 2-Panel Datasheets are NEVER overwritten by guessed %-column templates.
+                    var cvExtrasForVec = extraStrikeSegments.Count > 0 ? extraStrikeSegments : null;
+                    PdfPageContent? vecPrePage = null;
+                    bool skipAutoTemplate = false;
+                    if (!(vendorTemplateId is > 0))
+                    {
+                        SetLiveTool($"PdfPig (Vector & grid extraction · p.{page.Number}/{pageCount})");
+                        vecPrePage = ExtractVectorPage(page, cleanPageLetters, streamWords, pageRotation, cvExtrasForVec);
+                        if (vecPrePage.ExtractionType.Contains("Bordered", StringComparison.OrdinalIgnoreCase) ||
+                            vecPrePage.ExtractionType.Contains("2-Panel Form Datasheet", StringComparison.OrdinalIgnoreCase))
+                        {
+                            skipAutoTemplate = true;
+                        }
+                    }
+
                     PdfPageContent? templatePage = null;
-                    if (_vendorTemplateService != null && !(vendorTemplateId < 0))
+                    if (!skipAutoTemplate && _vendorTemplateService != null && !(vendorTemplateId < 0))
                     {
                         var pageTextForMatch = string.Join(" ", streamWords.Select(w => w.Text));
                         var matchedTpl = await _vendorTemplateService.FindMatchingTemplateAsync(
@@ -484,9 +500,12 @@ public class PdfExtractionService : IPdfExtractionService
                     }
                     else
                     {
-                        SetLiveTool($"PdfPig (Vector & grid extraction · p.{page.Number}/{pageCount})");
-                        var cvExtras = extraStrikeSegments.Count > 0 ? extraStrikeSegments : null;
-                        pageContent = ExtractVectorPage(page, cleanPageLetters, streamWords, pageRotation, cvExtras);
+                        if (vecPrePage == null)
+                        {
+                            SetLiveTool($"PdfPig (Vector & grid extraction · p.{page.Number}/{pageCount})");
+                            vecPrePage = ExtractVectorPage(page, cleanPageLetters, streamWords, pageRotation, cvExtrasForVec);
+                        }
+                        pageContent = vecPrePage;
                         vectorPages++;
                     }
 
@@ -816,11 +835,11 @@ public class PdfExtractionService : IPdfExtractionService
                         }
                     }
 
-                    // Sort scanned/lowest-accuracy pages first and cap at max 6 pages per document to keep Gemini token cost minimal
+                    // Sort scanned/lowest-accuracy pages first and cap at max 3 pages per document to keep latency fast & Gemini token cost minimal
                     foreach (var (pg, remainingIssue, _) in geminiCandidates
                         .OrderByDescending(c => c.IsScanned)
                         .ThenBy(c => c.Page.WordAccuracy ?? (c.Page.WordCount > 25 ? 85.0 : 0.0))
-                        .Take(6))
+                        .Take(3))
                     {
                         if (!pageAuditStates.TryGetValue(pg.PageNumber, out var st)) continue;
 
@@ -2420,7 +2439,15 @@ public class PdfExtractionService : IPdfExtractionService
             bool isWeak = pg.GroundTruthAvailable && pg.WordAccuracy is < 95.0;
             bool hasQualityGap = EvaluatePageQuality(pg, CountMeaningfulRawWords(st.CleanTexts, st.StreamWords)) != null ||
                                  !ValidatePageIntegrity(GetIntegritySourceTokens(st.CleanTexts, st.StreamWords), pg.TableRows, out _);
+            bool isVerifiedWideOrClean = pg.GroundTruthAvailable &&
+                                         pg.WordAccuracy is >= 97.0 &&
+                                         !hasQualityGap &&
+                                         (pg.ExtractionType.Contains("Bordered", StringComparison.OrdinalIgnoreCase) ||
+                                          pg.ExtractionType.Contains("Multi-Zone", StringComparison.OrdinalIgnoreCase) ||
+                                          pg.ExtractionType.Contains("Rotated", StringComparison.OrdinalIgnoreCase)) &&
+                                         !(pg.ExtractionType.Contains("Bordered", StringComparison.OrdinalIgnoreCase) && pg.TableRows.Count > 0 && pg.TableRows.Max(r => r.Count) < 4);
             bool isAutoComplexTable = mode == ExtractionMode.TokenSaver &&
+                                      !isVerifiedWideOrClean &&
                                       (pg.ExtractionType.Contains("Bordered", StringComparison.OrdinalIgnoreCase) ||
                                        pg.ExtractionType.Contains("Multi-Zone", StringComparison.OrdinalIgnoreCase) ||
                                        pg.ExtractionType.Contains("Fallback", StringComparison.OrdinalIgnoreCase) ||
@@ -3262,11 +3289,11 @@ public class PdfExtractionService : IPdfExtractionService
             if (maxCols >= 20 && avgNonEmpty < 2.5)
                 return $"column explosion ({maxCols} cols, avg {avgNonEmpty:F1} cells/row)";
 
-            // Detect merged multi-code cells (e.g., "4121S 4141S 4161S" crammed in one cell)
+            // Detect merged multi-code cells (e.g., "4121S 4141S 4161S" crammed in one cell) on narrow/weak tables
             int multiCodeCells = rows.Sum(r => r.Count(c =>
                 !string.IsNullOrWhiteSpace(c) &&
                 Regex.IsMatch(c.Trim(), @"^(?=.*\d)(?:[A-Z0-9-]{2,8}\s+){2,}[A-Z0-9-]{2,8}$")));
-            if (multiCodeCells >= 3)
+            if (multiCodeCells >= 3 && (maxCols <= 12 || !verifiedHighRecall))
                 return $"merged multi-code cells ({multiCodeCells} cells)";
 
             if (!verifiedHighRecall && !pageContent.ExtractionType.Contains("Prose", StringComparison.OrdinalIgnoreCase))
@@ -3378,12 +3405,22 @@ public class PdfExtractionService : IPdfExtractionService
         if (IsTextLikelyGarbled(candText))
             return true;
 
-        // Guard against lattice row collapse (e.g. a diagram frame causing 15 prose/equation lines to smash into 1-2 giant rows)
+        // Guard against lattice row collapse (e.g. diagram frame or merged PMS rows collapsing 60 clean rows into 37 stacked cells)
         int candWords = CountWords(candText);
         if (baseRows.Count >= 6 && candidateRows.Count <= Math.Max(2, baseRows.Count / 3) && candWords >= 20)
             return true;
+        if ((existingExtractionType ?? string.Empty).Contains("Bordered", StringComparison.OrdinalIgnoreCase) &&
+            baseRows.Count >= 10 &&
+            candidateRows.Count < (int)Math.Floor(baseRows.Count * 0.85))
+            return true;
         if (baseRows.Count >= 5 && candidateRows.Count * 2 < baseRows.Count &&
             candidateRows.Any(r => r.Any(c => c != null && c.Length > 360)))
+            return true;
+
+        // Reject external lattices that stack 3+ multi-line IDs into single cells when base rows kept them clean
+        int baseStackedIds = baseRows.Sum(r => r.Count(c => !string.IsNullOrWhiteSpace(c) && Regex.IsMatch(c.Trim(), @"^\d{1,5}(?:\r?\n\d{1,5}){2,}")));
+        int candStackedIds = candidateRows.Sum(r => r.Count(c => !string.IsNullOrWhiteSpace(c) && Regex.IsMatch(c.Trim(), @"^\d{1,5}(?:\r?\n\d{1,5}){2,}")));
+        if (candStackedIds > baseStackedIds && candStackedIds >= 2)
             return true;
 
         // Reject fused/garbled external OCR-like token corruption when PdfPig decoded clean native words

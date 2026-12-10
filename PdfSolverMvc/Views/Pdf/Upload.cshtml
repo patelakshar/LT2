@@ -105,13 +105,13 @@
         const fileItems = document.getElementById('fileItems');
 
         function toFriendlyStep(rawStep) {
-            const s = (rawStep || '').toLowerCase();
-            if (!s) return 'Reading pages and layout...';
-            if (s.includes('image') || s.includes('figure')) return 'Saving diagrams and pictures...';
-            if (s.includes('ocr') || s.includes('scan') || s.includes('paddle') || s.includes('rapid')) return 'Reading scanned pages...';
-            if (s.includes('consensus') || s.includes('audit') || s.includes('rule') || s.includes('learn') || s.includes('verify')) return 'Checking tables and formatting...';
-            if (s.includes('heal') || s.includes('gemini') || s.includes('checking page')) return 'Double-checking hard pages...';
-            return 'Reading pages and tables...';
+            const s = (rawStep || '').trim();
+            if (!s) return 'Reading pages and layout (PdfPig)...';
+            const lower = s.toLowerCase();
+            if (lower.includes('image') || lower.includes('figure')) return `Saving diagrams & images (${s})`;
+            if (lower.includes('ocr') || lower.includes('scan') || lower.includes('paddle') || lower.includes('rapid')) return `Reading scanned pages (${s})`;
+            if (lower.includes('heal') || lower.includes('gemini')) return `AI checking complex page (${s})`;
+            return s;
         }
 
         function renderFiles(files) {

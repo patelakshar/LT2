@@ -370,8 +370,9 @@ public sealed class GeminiService : IGeminiService
                 continue;
             }
 
-            int timeoutSeconds = hasMoreModels ? 18 : 35;
+            int timeoutSeconds = hasMoreModels ? 9 : 25;
             bool allKeysUnavailable = true;
+            int transientKeyFailures = 0;
 
             for (int keyIdx = 0; keyIdx < _apiKeys.Count; keyIdx++)
             {
@@ -392,9 +393,11 @@ public sealed class GeminiService : IGeminiService
                     {
                         int status = (int)response.StatusCode;
                         if (status is not (404 or 503 or 429)) allKeysUnavailable = false;
+                        else transientKeyFailures++;
                         string shortErr = body.Length > 200 ? body[..200] + "..." : body;
                         errors.Add($"Key#{keyIdx + 1} ({modelName}): HTTP {status} {shortErr}".Trim());
                         _logger.LogWarning("Gemini {Model} Key#{KeyNumber} returned HTTP {Status} ({Tag}).", modelName, keyIdx + 1, status, tag);
+                        if (hasMoreModels && transientKeyFailures >= 2) break;
                         continue;
                     }
 
@@ -412,8 +415,10 @@ public sealed class GeminiService : IGeminiService
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
+                    transientKeyFailures++;
                     errors.Add($"Key#{keyIdx + 1} ({modelName}): timed out after {timeoutSeconds}s");
                     _logger.LogWarning("Gemini {Model} Key#{KeyNumber} timed out after {Seconds}s ({Tag}).", modelName, keyIdx + 1, timeoutSeconds, tag);
+                    if (hasMoreModels && transientKeyFailures >= 2) break;
                 }
                 catch (HttpRequestException ex)
                 {
@@ -425,7 +430,7 @@ public sealed class GeminiService : IGeminiService
 
             if (hasMoreModels && allKeysUnavailable)
             {
-                _modelCooldownUntil[modelName] = DateTime.UtcNow.AddSeconds(600);
+                _modelCooldownUntil[modelName] = DateTime.UtcNow.AddMinutes(30);
             }
         }
 
