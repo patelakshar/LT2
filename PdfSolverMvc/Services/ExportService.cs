@@ -32,9 +32,20 @@ public class ExportService
     public byte[] ExportToCsv(
         List<PdfPageContent> pages,
         bool excludeStruck = false,
-        bool includePageHeaders = false)
+        bool includePageHeaders = false,
+        bool includeImageReferences = false)
     {
-        return _csvExportService.ExportToCsv(pages, excludeStruck, includePageHeaders);
+        return _csvExportService.ExportToCsv(pages, excludeStruck, includePageHeaders, includeImageReferences);
+    }
+
+    public byte[] ExportToMarkdown(
+        PdfDocumentRecord document,
+        List<PdfPageContent> pages,
+        bool excludeStruck = false,
+        bool includeImageReferences = true)
+    {
+        var title = string.IsNullOrWhiteSpace(document?.OriginalFileName) ? "Extracted Document" : document.OriginalFileName;
+        return _csvExportService.ExportToMarkdown(title, pages, excludeStruck, includeImageReferences);
     }
 
     public byte[] ExportToExcel(
@@ -46,6 +57,108 @@ public class ExportService
         using var ms = new MemoryStream();
         CreateExcelFile(ms, document, pages, excludeStruck, imageFolder);
         return ms.ToArray();
+    }
+
+    public byte[] ExportToCsvZipPackage(
+        PdfDocumentRecord document,
+        List<PdfPageContent> pages,
+        bool excludeStruck = false,
+        string? imageFolder = null)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(string.IsNullOrWhiteSpace(document?.OriginalFileName) ? "extracted" : document.OriginalFileName);
+        var cleanPages = pages ?? new List<PdfPageContent>();
+
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var csvBytes = _csvExportService.ExportToCsv(cleanPages, excludeStruck, includePageHeaders: false, includeImageReferences: true);
+            var csvEntry = zip.CreateEntry($"{baseName}_extracted.csv", CompressionLevel.Optimal);
+            using (var es = csvEntry.Open())
+            {
+                es.Write(csvBytes, 0, csvBytes.Length);
+            }
+
+            var html = _csvExportService.BuildVisualHtmlPreview(document?.OriginalFileName ?? baseName, cleanPages, excludeStruck, imageBasePath: "images");
+            var htmlBytes = Encoding.UTF8.GetBytes(html);
+            var htmlEntry = zip.CreateEntry($"{baseName}_preview.html", CompressionLevel.Optimal);
+            using (var es = htmlEntry.Open())
+            {
+                es.Write(htmlBytes, 0, htmlBytes.Length);
+            }
+
+            if (!string.IsNullOrWhiteSpace(imageFolder) && Directory.Exists(imageFolder))
+            {
+                WriteImagesToZipArchive(zip, cleanPages, imageFolder);
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    /// <summary>
+    /// Creates the unified, ready-to-deliver client bundle containing clean Markdown (.md),
+    /// extracted figures/logos under images/, structured Excel (.xlsx), and RFC 4180 CSV.
+    /// </summary>
+    public byte[] ExportDeliverableZipPackage(
+        PdfDocumentRecord document,
+        List<PdfPageContent> pages,
+        bool excludeStruck = false,
+        string? imageFolder = null)
+    {
+        var baseName = Path.GetFileNameWithoutExtension(string.IsNullOrWhiteSpace(document?.OriginalFileName) ? "deliverable" : document.OriginalFileName);
+        var cleanPages = pages ?? new List<PdfPageContent>();
+
+        using var ms = new MemoryStream();
+        using (var zip = new ZipArchive(ms, ZipArchiveMode.Create, leaveOpen: true))
+        {
+            var mdBytes = ExportToMarkdown(document!, cleanPages, excludeStruck, includeImageReferences: true);
+            var mdEntry = zip.CreateEntry($"{baseName}.md", CompressionLevel.Optimal);
+            using (var es = mdEntry.Open())
+            {
+                es.Write(mdBytes, 0, mdBytes.Length);
+            }
+
+            var xlsxBytes = ExportToExcel(document!, cleanPages, excludeStruck, imageFolder);
+            var xlsxEntry = zip.CreateEntry($"{baseName}.xlsx", CompressionLevel.Optimal);
+            using (var es = xlsxEntry.Open())
+            {
+                es.Write(xlsxBytes, 0, xlsxBytes.Length);
+            }
+
+            var csvBytes = _csvExportService.ExportToCsv(cleanPages, excludeStruck, includePageHeaders: false, includeImageReferences: true);
+            var csvEntry = zip.CreateEntry($"{baseName}.csv", CompressionLevel.Optimal);
+            using (var es = csvEntry.Open())
+            {
+                es.Write(csvBytes, 0, csvBytes.Length);
+            }
+
+            if (!string.IsNullOrWhiteSpace(imageFolder) && Directory.Exists(imageFolder))
+            {
+                WriteImagesToZipArchive(zip, cleanPages, imageFolder);
+            }
+        }
+
+        return ms.ToArray();
+    }
+
+    private static void WriteImagesToZipArchive(ZipArchive zip, List<PdfPageContent> cleanPages, string imageFolder)
+    {
+        var addedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var img in cleanPages
+            .SelectMany(p => p.Images ?? Enumerable.Empty<PdfExtractedImage>())
+            .Where(i => i.IsMeaningfulPhoto && !string.IsNullOrWhiteSpace(i.RelativeFileName)))
+        {
+            var safeName = Path.GetFileName(img.RelativeFileName);
+            if (!addedFiles.Add(safeName)) continue;
+
+            var fullImgPath = Path.Combine(imageFolder, safeName);
+            if (!File.Exists(fullImgPath)) continue;
+
+            var imgBytes = File.ReadAllBytes(fullImgPath);
+            var imgEntry = zip.CreateEntry($"images/{safeName}", CompressionLevel.Optimal);
+            using var es = imgEntry.Open();
+            es.Write(imgBytes, 0, imgBytes.Length);
+        }
     }
 
     private void CreateExcelFile(
@@ -62,9 +175,10 @@ public class ExportService
         }
 
         var perSheetImages = new List<List<EmbeddedExcelImage>>(cleanPages.Count);
+        var mediaHashToFile = new Dictionary<string, string>(StringComparer.Ordinal);
         for (int i = 0; i < cleanPages.Count; i++)
         {
-            perSheetImages.Add(ResolveSheetImages(cleanPages[i], i + 1, imageFolder));
+            perSheetImages.Add(ResolveSheetImages(cleanPages[i], i + 1, imageFolder, mediaHashToFile));
         }
 
         var drawingSheetIndices = Enumerable.Range(0, cleanPages.Count)
@@ -80,6 +194,7 @@ public class ExportService
         WriteZipEntry(zip, "xl/_rels/workbook.xml.rels", GenerateWorkbookRelsXml(cleanPages.Count));
         WriteZipEntry(zip, "xl/styles.xml", GenerateStylesXml());
 
+        var writtenMedia = new HashSet<string>(StringComparer.Ordinal);
         for (int i = 0; i < cleanPages.Count; i++)
         {
             int sheetNum = i + 1;
@@ -95,13 +210,20 @@ public class ExportService
                 WriteZipEntry(zip, $"xl/drawings/drawing{sheetNum}.xml", GenerateDrawingXml(imgs));
                 foreach (var img in imgs)
                 {
-                    WriteBinaryZipEntry(zip, img.MediaEntryName, img.PngBytes);
+                    if (writtenMedia.Add(img.MediaEntryName))
+                    {
+                        WriteBinaryZipEntry(zip, img.MediaEntryName, img.PngBytes);
+                    }
                 }
             }
         }
     }
 
-    private static List<EmbeddedExcelImage> ResolveSheetImages(PdfPageContent page, int sheetNum, string? imageFolder)
+    private static List<EmbeddedExcelImage> ResolveSheetImages(
+        PdfPageContent page,
+        int sheetNum,
+        string? imageFolder,
+        Dictionary<string, string>? mediaHashToFile = null)
     {
         var result = new List<EmbeddedExcelImage>();
         if (string.IsNullOrWhiteSpace(imageFolder) || !Directory.Exists(imageFolder) || page.Images == null)
@@ -159,7 +281,20 @@ public class ExportService
             double rowHt = Math.Min(140.0, Math.Max(34.0, dispHpt + 8.0));
             double colW = Math.Clamp(dispWpt / 5.2 + 2.0, 14.0, 48.0);
 
-            var mediaFile = $"sheet{sheetNum}_img{imgCounter}.png";
+            string mediaFile;
+            if (mediaHashToFile != null)
+            {
+                var hashKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(pngBytes));
+                if (!mediaHashToFile.TryGetValue(hashKey, out mediaFile!))
+                {
+                    mediaFile = $"sheet{sheetNum}_img{imgCounter}.png";
+                    mediaHashToFile[hashKey] = mediaFile;
+                }
+            }
+            else
+            {
+                mediaFile = $"sheet{sheetNum}_img{imgCounter}.png";
+            }
             result.Add(new EmbeddedExcelImage(
                 img.ImageId,
                 $"xl/media/{mediaFile}",
@@ -202,9 +337,12 @@ public class ExportService
         sb.AppendLine("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
         sb.AppendLine("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
         sb.AppendLine("  <sheets>");
+        var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         for (int i = 0; i < pages.Count; i++)
         {
-            sb.AppendLine($"    <sheet name=\"Page {pages[i].PageNumber}\" sheetId=\"{i + 1}\" r:id=\"rId{i + 2}\"/>");
+            var baseName = $"Page {pages[i].PageNumber}";
+            var sheetName = usedNames.Add(baseName) ? baseName : $"Page {i + 1}_{pages[i].PageNumber}";
+            sb.AppendLine($"    <sheet name=\"{EscapeXml(sheetName)}\" sheetId=\"{i + 1}\" r:id=\"rId{i + 2}\"/>");
         }
         sb.AppendLine("  </sheets>");
         sb.AppendLine("</workbook>");
@@ -245,10 +383,11 @@ public class ExportService
                "    <font><b/><name val=\"Calibri\"/><sz val=\"11\"/></font>\n" +
                "    <font><strike/><name val=\"Calibri\"/><sz val=\"11\"/><color rgb=\"FFC00000\"/></font>\n" +
                "  </fonts>\n" +
-               "  <fills count=\"3\">\n" +
+               "  <fills count=\"4\">\n" +
                "    <fill><patternFill patternType=\"none\"/></fill>\n" +
                "    <fill><patternFill patternType=\"gray125\"/></fill>\n" +
                "    <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F2F2\"/></patternFill></fill>\n" +
+               "    <fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFEE2E2\"/></patternFill></fill>\n" +
                "  </fills>\n" +
                "  <borders count=\"2\">\n" +
                "    <border><left/><right/><top/><bottom/></border>\n" +
@@ -258,7 +397,7 @@ public class ExportService
                "  <cellXfs count=\"3\">\n" +
                "    <xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyFont=\"1\"/>\n" +
                "    <xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyFont=\"1\" applyFill=\"1\"/>\n" +
-               "    <xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyFont=\"1\"/>\n" +
+               "    <xf numFmtId=\"0\" fontId=\"2\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyFont=\"1\" applyFill=\"1\"/>\n" +
                "  </cellXfs>\n" +
                "</styleSheet>";
     }

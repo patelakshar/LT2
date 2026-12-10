@@ -1,0 +1,9 @@
+pymupdf>=1.28.0
+pdfplumber>=0.11.0
+rapidocr-onnxruntime>=1.2.3
+img2table>=2.0.0
+onnxtr>=0.10.0
+surya-ocr>=0.24.1
+chandra-ocr>=0.3.0
+pillow>=10.0.0
+numpy>=1.26.0

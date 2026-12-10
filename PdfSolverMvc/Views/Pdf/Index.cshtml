@@ -1,18 +1,19 @@
 @model PdfListViewModel
 @{
-    ViewData["Title"] = "2. List Information";
+    ViewData["Title"] = "My Documents";
+    var readyCount = Model.Documents.Count(d => string.Equals(d.Status, "Processed", StringComparison.OrdinalIgnoreCase));
 }
 
 <div class="d-flex flex-wrap justify-content-between align-items-center mb-4 gap-2">
     <div>
-        <h2 class="h4 fw-bold mb-1">Uploaded PDFs &amp; Extracted Registry</h2>
-        <p class="text-muted small mb-0">Inspect extracted grids, embedded images/logos, and original documents.</p>
+        <h2 class="h4 fw-bold mb-1">My Documents</h2>
+        <p class="text-muted small mb-0">Open any document to preview it, or download your ready-to-use files in one click.</p>
     </div>
     <div class="d-flex gap-2">
         @if (Model.TotalFiles > 0)
         {
             <form asp-action="DeleteAll" method="post" class="d-inline"
-                  onsubmit="return confirm('Clear ALL uploaded PDFs and extracted data?');">
+                  onsubmit="return confirm('Remove all uploaded documents from your list?');">
                 @Html.AntiForgeryToken()
                 <button type="submit" class="btn btn-outline-danger fw-semibold px-3">
                     <i class="bi bi-trash3 me-1"></i>Clear All
@@ -20,7 +21,7 @@
             </form>
         }
         <a asp-action="Upload" class="btn btn-primary fw-semibold px-3">
-            <i class="bi bi-plus-lg me-1"></i>Upload More PDFs
+            <i class="bi bi-cloud-arrow-up me-1"></i>Upload PDF
         </a>
     </div>
 </div>
@@ -30,7 +31,7 @@
         <div class="card lt-kpi-card p-3">
             <div class="d-flex justify-content-between align-items-center">
                 <div>
-                    <div class="text-muted small fw-semibold text-uppercase">Total PDFs</div>
+                    <div class="text-muted small fw-semibold text-uppercase">Documents</div>
                     <div class="fs-2 fw-bold text-dark">@Model.TotalFiles</div>
                 </div>
                 <div class="bg-primary bg-opacity-10 text-primary rounded-3 p-3">
@@ -53,14 +54,14 @@
         </div>
     </div>
     <div class="col-md-4">
-        <div class="card lt-kpi-card p-3" style="border-left-color: #f59e0b;">
+        <div class="card lt-kpi-card p-3" style="border-left-color: #10b981;">
             <div class="d-flex justify-content-between align-items-center">
                 <div>
-                    <div class="text-muted small fw-semibold text-uppercase">AI Processed</div>
-                    <div class="fs-2 fw-bold text-dark">@Model.AiProcessedCount</div>
+                    <div class="text-muted small fw-semibold text-uppercase">Ready to Download</div>
+                    <div class="fs-2 fw-bold text-dark">@readyCount</div>
                 </div>
-                <div class="bg-warning bg-opacity-10 text-warning rounded-3 p-3">
-                    <i class="bi bi-upc-scan fs-4"></i>
+                <div class="bg-success bg-opacity-10 text-success rounded-3 p-3">
+                    <i class="bi bi-check-circle fs-4"></i>
                 </div>
             </div>
         </div>
@@ -69,27 +70,19 @@
 
 <form method="get" asp-action="Index" class="card p-3 mb-4">
     <div class="row g-2 align-items-center">
-        <div class="col-md-6">
-            <div class="input-group">
+        <div class="col-md-9">
+            <div class="input-group input-group-sm">
                 <span class="input-group-text bg-white"><i class="bi bi-search text-muted"></i></span>
                 <input type="text" name="searchQuery" value="@Model.SearchQuery" class="form-control"
-                       placeholder="Search by file name or extracted text..." />
+                       placeholder="Search your documents by name or text..." />
             </div>
         </div>
-        <div class="col-md-3">
-            <select name="filterStatus" class="form-select">
-                <option value="All" selected="@(Model.FilterStatus == "All")">All Methods / Status</option>
-                <option value="DirectText" selected="@(Model.FilterStatus == "DirectText")">Direct Text (PdfPig)</option>
-                <option value="PaddleLocal" selected="@(Model.FilterStatus == "PaddleLocal")">Local PaddleOCR</option>
-                <option value="HybridLocal" selected="@(Model.FilterStatus == "HybridLocal")">Hybrid Local</option>
-                <option value="AiExtracted" selected="@(Model.FilterStatus == "AiExtracted")">AI Extracted</option>
-                <option value="HybridAi" selected="@(Model.FilterStatus == "HybridAi")">Hybrid AI</option>
-                <option value="PartialScanned" selected="@(Model.FilterStatus == "PartialScanned")">Scanned (Needs AI)</option>
-            </select>
-        </div>
         <div class="col-md-3 d-flex gap-2">
-            <button type="submit" class="btn btn-dark flex-grow-1 fw-semibold">Filter</button>
-            <a asp-action="Index" class="btn btn-outline-secondary">Reset</a>
+            <button type="submit" class="btn btn-dark btn-sm flex-grow-1 fw-semibold">Search</button>
+            @if (!string.IsNullOrWhiteSpace(Model.SearchQuery))
+            {
+                <a asp-action="Index" class="btn btn-outline-secondary btn-sm">Clear</a>
+            }
         </div>
     </div>
 </form>
@@ -99,22 +92,20 @@
         <table class="table table-hover align-middle mb-0">
             <thead class="table-light">
                 <tr class="small text-uppercase text-muted">
-                    <th>File Name</th>
-                    <th>Pages</th>
-                    <th>Size</th>
-                    <th>Extraction</th>
-                    <th>Tool &amp; Tokens</th>
-                    <th>Uploaded (UTC)</th>
-                    <th class="text-end">Actions</th>
+                    <th>Document</th>
+                    <th>Pages &amp; Size</th>
+                    <th>Status</th>
+                    <th>Added</th>
+                    <th class="text-end">Download / Open</th>
                 </tr>
             </thead>
             <tbody>
                 @if (!Model.Documents.Any())
                 {
                     <tr>
-                        <td colspan="7" class="text-center py-5 text-muted">
+                        <td colspan="5" class="text-center py-5 text-muted">
                             <i class="bi bi-inbox fs-2 d-block mb-2"></i>
-                            No PDFs found. <a asp-action="Upload" class="fw-semibold">Upload your first PDF</a> to get started.
+                            No documents yet. <a asp-action="Upload" class="fw-semibold">Upload your first PDF</a>.
                         </td>
                     </tr>
                 }
@@ -123,49 +114,61 @@
                     foreach (var doc in Model.Documents)
                     {
                         var sizeKb = Math.Round(doc.FileSizeBytes / 1024.0, 1);
+                        var sizeLabel = sizeKb >= 1024 ? $"{Math.Round(sizeKb / 1024.0, 1)} MB" : $"{sizeKb} KB";
+                        bool isReady = string.Equals(doc.Status, "Processed", StringComparison.OrdinalIgnoreCase);
                         <tr>
                             <td>
-                                <a asp-action="Details" asp-route-id="@doc.Id" class="fw-semibold text-decoration-none text-dark">
-                                    <i class="bi bi-file-earmark-pdf-fill text-danger me-2"></i>@doc.OriginalFileName
+                                <a asp-action="Details" asp-route-id="@doc.Id" class="fw-semibold text-decoration-none text-dark d-inline-flex align-items-center gap-2">
+                                    <i class="bi bi-file-earmark-pdf-fill text-danger"></i>
+                                    <span class="text-truncate" style="max-width: 300px;" title="@doc.OriginalFileName">@doc.OriginalFileName</span>
                                 </a>
                             </td>
-                            <td><span class="badge bg-light text-dark border">@doc.PageCount</span></td>
-                            <td class="small text-muted">@(sizeKb >= 1024 ? $"{Math.Round(sizeKb / 1024.0, 2)} MB" : $"{sizeKb} KB")</td>
+                            <td class="small">
+                                <span class="badge bg-light text-dark border">@doc.PageCount @(doc.PageCount == 1 ? "page" : "pages")</span>
+                                <span class="text-muted ms-1">@sizeLabel</span>
+                            </td>
                             <td>
-                                <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">@doc.ExtractionMethod</span>
-                                @if (doc.Status != "Processed")
+                                @if (isReady)
                                 {
-                                    <span class="badge bg-warning text-dark">@doc.Status</span>
+                                    <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 rounded-pill px-2 py-1">
+                                        <i class="bi bi-check-circle-fill me-1"></i>Ready
+                                    </span>
+                                }
+                                else
+                                {
+                                    <span class="badge bg-warning text-dark rounded-pill px-2 py-1">
+                                        <i class="bi bi-exclamation-circle me-1"></i>Please Check
+                                    </span>
                                 }
                             </td>
-                            <td>
-                                @{
-                                    var toolSummary = doc.GetToolSummary();
-                                    var isLocal = !toolSummary.Contains("Gemini", StringComparison.OrdinalIgnoreCase);
-                                }
-                                <span class="badge @(isLocal ? "bg-light text-dark border" : "bg-info bg-opacity-10 text-primary border border-info border-opacity-25")"
-                                      title="Tool: @toolSummary | Model: @doc.ModelUsed | In: @doc.InputTokens.ToString("N0") / Out: @doc.OutputTokens.ToString("N0") / Total: @doc.TotalTokens.ToString("N0")">
-                                    <i class="bi @(isLocal ? "bi-cpu" : "bi-robot") me-1"></i>@toolSummary &bull; @doc.TotalTokens.ToString("N0") tokens
-                                </span>
-                            </td>
-                            <td class="small text-muted">@doc.UploadedAtUtc.ToString("yyyy-MM-dd HH:mm")</td>
+                            <td class="small text-muted text-nowrap">@doc.UploadedAtUtc.ToLocalTime().ToString("MMM dd, yyyy HH:mm")</td>
                             <td class="text-end text-nowrap">
-                                <a asp-action="Details" asp-route-id="@doc.Id" class="btn btn-sm btn-primary fw-semibold">
-                                    <i class="bi bi-eye me-1"></i>View Content
-                                </a>
-                                <a asp-action="ExportCsv" asp-route-id="@doc.Id" class="btn btn-sm btn-success fw-semibold" title="Download Extracted CSV">
-                                    <i class="bi bi-file-earmark-spreadsheet me-1"></i>CSV
-                                </a>
-                                <a asp-action="ViewFile" asp-route-id="@doc.Id" asp-route-download="true" class="btn btn-sm btn-outline-secondary" title="Download PDF">
-                                    <i class="bi bi-download"></i>
-                                </a>
-                                <form asp-action="Delete" asp-route-id="@doc.Id" method="post" class="d-inline"
-                                      onsubmit="return confirm('Delete this PDF and its extracted data?');">
-                                    @Html.AntiForgeryToken()
-                                    <button type="submit" class="btn btn-sm btn-outline-danger" title="Delete">
-                                        <i class="bi bi-trash"></i>
+                                <div class="btn-group btn-group-sm">
+                                    <a asp-action="Details" asp-route-id="@doc.Id" class="btn btn-primary fw-semibold">
+                                        <i class="bi bi-eye me-1"></i>Open
+                                    </a>
+                                    <a asp-action="ExportDeliverablePackage" asp-route-id="@doc.Id" class="btn btn-success" title="Download Excel, Markdown, CSV & Images (.zip)">
+                                        <i class="bi bi-box-seam me-1"></i>Download (.zip)
+                                    </a>
+                                    <button type="button" class="btn btn-outline-secondary dropdown-toggle dropdown-toggle-split" data-bs-toggle="dropdown" aria-expanded="false">
+                                        <span class="visually-hidden">More</span>
                                     </button>
-                                </form>
+                                    <ul class="dropdown-menu dropdown-menu-end lt-dropdown-menu">
+                                        <li><a class="dropdown-item" asp-action="ExportExcel" asp-route-id="@doc.Id"><span><i class="bi bi-file-earmark-excel me-2 text-success"></i>Excel (.xlsx)</span></a></li>
+                                        <li><a class="dropdown-item" asp-action="ExportMarkdown" asp-route-id="@doc.Id"><span><i class="bi bi-file-earmark-text me-2 text-primary"></i>Markdown (.md)</span></a></li>
+                                        <li><a class="dropdown-item" asp-action="ExportCsv" asp-route-id="@doc.Id"><span><i class="bi bi-file-earmark-spreadsheet me-2 text-secondary"></i>CSV (.csv)</span></a></li>
+                                        <li><a class="dropdown-item" asp-action="ViewFile" asp-route-id="@doc.Id" asp-route-download="true"><span><i class="bi bi-download me-2"></i>Original PDF</span></a></li>
+                                        <li><hr class="dropdown-divider my-1" /></li>
+                                        <li>
+                                            <form asp-action="Delete" asp-route-id="@doc.Id" method="post" onsubmit="return confirm('Delete this document?');">
+                                                @Html.AntiForgeryToken()
+                                                <button type="submit" class="dropdown-item text-danger w-100 text-start">
+                                                    <span><i class="bi bi-trash me-2"></i>Delete</span>
+                                                </button>
+                                            </form>
+                                        </li>
+                                    </ul>
+                                </div>
                             </td>
                         </tr>
                     }

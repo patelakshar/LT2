@@ -24,13 +24,30 @@ appsettings.Development.json
 pdfsolver.db*
 UploadedPdfs/*
 !UploadedPdfs/.gitkeep
+PdfSolverMvc/UploadedPdfs/*
+!PdfSolverMvc/UploadedPdfs/.gitkeep
+/PDF/
+/32 CSV/
 ExtractedImages/
 TestResults/
 *.log
 *.tmp
 *.csv
 *.txt
+!PdfSolverMvc/PythonWorker/requirements.txt
 *.pdf
+
+## Python virtualenv & cache
+PdfSolverMvc/PythonWorker/.venv/
+**/__pycache__/
+*.pyc
+
+## Rust & Java worker build/binary artifacts (keep source files, rebuild locally)
+PdfSolverMvc/RustWorker/target/
+PdfSolverMvc/JavaWorker/*.jar
+PdfSolverMvc/JavaWorker/**/*.jar
+PdfSolverMvc/JavaWorker/*.class
+PdfSolverMvc/JavaWorker/**/*.class
 
 ## OS generated
 .DS_Store

@@ -17,6 +17,7 @@ public sealed class GeminiService : IGeminiService
     private readonly int _maxOutputTokens;
     private readonly string _layoutCachePath;
     private readonly ConcurrentDictionary<string, PageLayoutPlan> _layoutCache = new(StringComparer.Ordinal);
+    private static readonly ConcurrentDictionary<string, DateTime> _modelCooldownUntil = new(StringComparer.OrdinalIgnoreCase);
     private readonly ILogger<GeminiService> _logger;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -196,6 +197,33 @@ public sealed class GeminiService : IGeminiService
         }
     }
 
+    public async Task<RuleProposalResult> ProposeRulesFromPageAsync(
+        string pdfFilePath,
+        int zeroBasedPageIndex,
+        string tablePreview,
+        IReadOnlyList<string> missingTokens,
+        CancellationToken cancellationToken = default)
+    {
+        if (!IsConfigured)
+        {
+            return new RuleProposalResult(false, new(), null, Error: "Gemini API key is not configured.");
+        }
+
+        try
+        {
+            byte[] pngBytes = await RenderPagePngAsync(pdfFilePath, zeroBasedPageIndex, _analyzerDpi, 85, cancellationToken);
+            var prompt = AiRuleLearnerService.BuildRuleDiscoveryPrompt(tablePreview, missingTokens);
+            var payload = BuildPayload(prompt, pngBytes, maxTokens: 1536);
+            var apiResponse = await PostAndGetTextAsync(payload, $"LearnRules p{zeroBasedPageIndex + 1}", cancellationToken);
+            return AiRuleLearnerService.ParseRuleProposalJson(apiResponse.Text, ActiveModel, apiResponse.Usage);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Gemini rule learning failed on page {Page}", zeroBasedPageIndex + 1);
+            return new RuleProposalResult(false, new(), null, Error: ex.Message);
+        }
+    }
+
     private static Task<byte[]> RenderPagePngAsync(
         string pdfFilePath,
         int zeroBasedPageIndex,
@@ -337,7 +365,13 @@ public sealed class GeminiService : IGeminiService
         {
             var modelName = _models[mIdx];
             bool hasMoreModels = mIdx < _models.Count - 1;
-            int timeoutSeconds = hasMoreModels ? 45 : 65;
+            if (hasMoreModels && _modelCooldownUntil.TryGetValue(modelName, out var until) && DateTime.UtcNow < until)
+            {
+                continue;
+            }
+
+            int timeoutSeconds = hasMoreModels ? 18 : 35;
+            bool allKeysUnavailable = true;
 
             for (int keyIdx = 0; keyIdx < _apiKeys.Count; keyIdx++)
             {
@@ -357,12 +391,14 @@ public sealed class GeminiService : IGeminiService
                     if (!response.IsSuccessStatusCode)
                     {
                         int status = (int)response.StatusCode;
+                        if (status is not (404 or 503 or 429)) allKeysUnavailable = false;
                         string shortErr = body.Length > 200 ? body[..200] + "..." : body;
                         errors.Add($"Key#{keyIdx + 1} ({modelName}): HTTP {status} {shortErr}".Trim());
                         _logger.LogWarning("Gemini {Model} Key#{KeyNumber} returned HTTP {Status} ({Tag}).", modelName, keyIdx + 1, status, tag);
                         continue;
                     }
 
+                    allKeysUnavailable = false;
                     using var doc = JsonDocument.Parse(body);
                     var (text, finishReason) = ExtractCandidateText(doc.RootElement);
                     if (string.IsNullOrWhiteSpace(text))
@@ -381,9 +417,15 @@ public sealed class GeminiService : IGeminiService
                 }
                 catch (HttpRequestException ex)
                 {
+                    allKeysUnavailable = false;
                     errors.Add($"Key#{keyIdx + 1} ({modelName}): {ex.Message}");
                     _logger.LogWarning(ex, "Gemini {Model} Key#{KeyNumber} request error ({Tag}).", modelName, keyIdx + 1, tag);
                 }
+            }
+
+            if (hasMoreModels && allKeysUnavailable)
+            {
+                _modelCooldownUntil[modelName] = DateTime.UtcNow.AddSeconds(600);
             }
         }
 

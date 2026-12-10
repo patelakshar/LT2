@@ -3,12 +3,8 @@
 @using PdfSolverMvc.Services
 @model PdfDetailsViewModel
 @{
-    ViewData["Title"] = $"List Information - {Model.Document.OriginalFileName}";
-    var totalImages = Model.Pages.Sum(p => p.Images?.Count ?? 0);
-    var modelUsed = !string.IsNullOrWhiteSpace(Model.Document.ModelUsed) ? Model.Document.ModelUsed : "Local (PdfPig)";
-    var toolSummary = Model.Document.GetToolSummary();
-    var usedAiModel = toolSummary.Contains("Gemini", StringComparison.OrdinalIgnoreCase) || Model.Document.TotalTokens > 0;
-    var modelBadgeText = $"{toolSummary} • {Model.Document.TotalTokens:N0} tokens";
+    ViewData["Title"] = Model.Document.OriginalFileName;
+    var totalImages = Model.Pages.Sum(p => p.Images?.Count(i => i.IsMeaningfulPhoto) ?? 0);
 
     bool HasStrikethrough(string? text) => !string.IsNullOrEmpty(text) && text.Contains("~~");
     bool IsEntirelyStruck(string? text) => !string.IsNullOrEmpty(text) && text.Trim().StartsWith("~~") && text.Trim().EndsWith("~~") && text.Trim().Length > 4;
@@ -21,7 +17,7 @@
             return new Microsoft.AspNetCore.Html.HtmlString(System.Net.WebUtility.HtmlEncode(text));
         }
 
-        var tokenRegex = new Regex(@"~~(.*?)~~|\[IMG:\s*(P\d+-IMG\d+)\s*\]", RegexOptions.IgnoreCase);
+        var tokenRegex = new Regex(@"~~(.*?)~~|\[IMG:\s*(P\d+-(?:IMG|FIG)\d+)\s*\]", RegexOptions.IgnoreCase);
         var sb = new System.Text.StringBuilder();
         int pos = 0;
 
@@ -36,10 +32,6 @@
             {
                 var inner = System.Net.WebUtility.HtmlEncode(m.Groups[1].Value);
                 sb.Append($"<del class=\"strike-text\">{inner}</del>");
-            }
-            else if (m.Groups[2].Success)
-            {
-                // Strip any legacy [IMG: ...] marker cleanly so raw references never clutter extracted cells.
             }
 
             pos = m.Index + m.Length;
@@ -58,7 +50,8 @@
         PdfSolverMvc.Models.PdfPageContent? page,
         int rowIdx,
         int displayColIdx,
-        int[]? colMap)
+        int[]? colMap,
+        HashSet<string>? renderedImageIds = null)
     {
         var baseHtml = RenderMarkup(text, page).ToString() ?? string.Empty;
         if (page?.Images == null || page.Images.Count == 0)
@@ -81,18 +74,32 @@
         var sb = new System.Text.StringBuilder(baseHtml);
         foreach (var img in cellImgs)
         {
+            renderedImageIds?.Add(img.ImageId);
             var imgUrl = Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName }) ?? "#";
-            var title = System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(img.NearbyCaption) ? "Embedded PDF Image" : img.NearbyCaption);
+            var rawCap = string.IsNullOrWhiteSpace(img.NearbyCaption) ? $"Image on Page {page.PageNumber}" : img.NearbyCaption;
+            var title = System.Net.WebUtility.HtmlEncode(rawCap);
+            var jsUrl = System.Text.Json.JsonSerializer.Serialize(imgUrl);
+            var jsTitle = System.Text.Json.JsonSerializer.Serialize(rawCap);
+            var jsMeta = System.Text.Json.JsonSerializer.Serialize($"Page {page.PageNumber}");
             if (sb.Length > 0) sb.Append("<br/>");
-            sb.Append($"<a href=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" target=\"_blank\" onclick=\"event.stopPropagation()\" class=\"d-inline-block my-1\" title=\"{title}\">");
-            sb.Append($"<img src=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" alt=\"{title}\" loading=\"lazy\" class=\"border rounded bg-white p-1\" style=\"max-height:54px;max-width:190px;object-fit:contain;\" />");
+            sb.Append($"<a href=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" onclick=\"event.preventDefault();event.stopPropagation();openCsvImageLightbox({jsUrl},{jsTitle},{jsMeta});\" class=\"d-inline-block my-1 text-decoration-none\" title=\"Click to enlarge\">");
+            sb.Append($"<img src=\"{System.Net.WebUtility.HtmlEncode(imgUrl)}\" alt=\"{title}\" loading=\"lazy\" class=\"border rounded bg-white p-1 d-block\" style=\"max-height:76px;max-width:240px;object-fit:contain;\" />");
             sb.Append("</a>");
         }
         return new Microsoft.AspNetCore.Html.HtmlString(sb.ToString());
     }
 
-    // Build normalized CSV rows once per page keeping columns anchored for real inline images
-    var syncedPages = Model.Pages
+    const int uiPageSize = 20;
+    bool usePagination = Model.Pages.Count > 25;
+    int totalUiBatches = Math.Max(1, (int)Math.Ceiling(Model.Pages.Count / (double)uiPageSize));
+    int currentUiBatch = usePagination && int.TryParse(Context.Request.Query["uiPage"], out var reqUiPage)
+        ? Math.Clamp(reqUiPage, 1, totalUiBatches)
+        : 1;
+    var visiblePages = usePagination
+        ? Model.Pages.Skip((currentUiBatch - 1) * uiPageSize).Take(uiPageSize).ToList()
+        : Model.Pages;
+
+    var syncedPages = visiblePages
         .Select(p =>
         {
             var rws = CsvExportService.BuildNormalizedCsvRows(p, includeImageColumns: true, out var colMap);
@@ -100,10 +107,14 @@
         })
         .ToList();
 
-    int totalCrossedOutRows = syncedPages.Sum(sp => sp.Rows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c))));
+    int totalCrossedOutRows = usePagination
+        ? Model.Pages.Sum(pg => pg.TableRows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c))))
+        : syncedPages.Sum(sp => sp.Rows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c))));
+
+    int pagesWithImagesCount = Model.Pages.Count(pg => pg.Images?.Any(i => i.IsMeaningfulPhoto) == true);
+    bool isReady = string.Equals(Model.Document.Status, "Processed", StringComparison.OrdinalIgnoreCase);
 }
 
-<!-- Document Details Header Card -->
 @if (TempData["Success"] is string okMsg)
 {
     <div class="alert alert-success alert-dismissible fade show py-2 small mb-3" role="alert">
@@ -121,7 +132,7 @@
 
 <section class="lt-details-header-card">
     <div class="lt-breadcrumb-row">
-        <a asp-action="Index">List Information</a>
+        <a asp-action="Index">My Documents</a>
         <span class="mx-1">/</span>
         <span>@Model.Document.OriginalFileName</span>
     </div>
@@ -129,96 +140,169 @@
     <div class="lt-details-title-row">
         <i class="bi bi-file-earmark-pdf-fill text-danger fs-4"></i>
         <h1 class="lt-details-filename">@Model.Document.OriginalFileName</h1>
-        <span class="lt-pill-mode">@Model.Document.ExtractionMethod</span>
-        <span class="badge bg-info bg-opacity-10 text-dark border border-info border-opacity-25">
-            <i class="bi bi-wrench-adjustable me-1"></i>Tool: @toolSummary
-        </span>
-        <span class="lt-pill-tokens"
-              title="In: @Model.Document.InputTokens.ToString("N0") / Out: @Model.Document.OutputTokens.ToString("N0")@(Model.Document.ThinkingTokens > 0 ? $" / Think: {Model.Document.ThinkingTokens:N0}" : "") / Total: @Model.Document.TotalTokens.ToString("N0")">
-            <i class="bi @(usedAiModel ? "bi-robot" : "bi-cpu") me-1"></i>@modelBadgeText
-            @if (usedAiModel)
+        @if (isReady)
+        {
+            <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 rounded-pill px-2 py-1">
+                <i class="bi bi-check-circle-fill me-1"></i>Ready to Download
+            </span>
+        }
+        else
+        {
+            <span class="badge bg-warning text-dark rounded-pill px-2 py-1">
+                <i class="bi bi-exclamation-circle me-1"></i>Please Check
+            </span>
+        }
+        <span class="lt-pill-tokens">
+            @Model.Document.PageCount @(Model.Document.PageCount == 1 ? "page" : "pages")
+            @if (totalImages > 0)
             {
-                <span class="text-muted fw-normal ms-1">(In: @Model.Document.InputTokens.ToString("N0") / Out: @Model.Document.OutputTokens.ToString("N0"))</span>
+                @: &middot; @totalImages @(totalImages == 1 ? "image" : "images")
             }
         </span>
     </div>
 
-    <div class="lt-details-actions-row">
-        <a asp-action="ExportCsv" asp-route-id="@Model.Document.Id" id="exportCsvBtn" class="btn btn-lt-emerald">
-            <i class="bi bi-file-earmark-spreadsheet me-1"></i>Export CSV
-        </a>
-        <a asp-action="ExportExcel" asp-route-id="@Model.Document.Id" id="exportExcelBtn" class="btn btn-lt-outline">
-            <i class="bi bi-file-earmark-excel me-1"></i>Export Excel
-        </a>
-        <a asp-action="ExportText" asp-route-id="@Model.Document.Id" class="btn btn-lt-outline">
-            <i class="bi bi-file-earmark-text me-1"></i>Aligned Text
-        </a>
-        <a asp-action="ViewFile" asp-route-id="@Model.Document.Id" asp-route-download="true" class="btn btn-lt-outline">
-            <i class="bi bi-download me-1"></i>Download PDF
-        </a>
-        <button type="button" class="btn btn-lt-outline" data-bs-toggle="modal" data-bs-target="#correctionMemoryModal" id="openCorrectionMemoryBtn">
-            <i class="bi bi-journal-check me-1"></i>Correction Memory (@Model.CorrectionRules.Count)
-        </button>
-        <a asp-action="Upload" class="btn btn-lt-royal">
-            <i class="bi bi-cloud-arrow-up me-1"></i>Upload Another
-        </a>
+    <div class="lt-action-bar">
+        <div class="lt-action-group">
+            <a asp-action="ExportDeliverablePackage" asp-route-id="@Model.Document.Id" id="exportDeliverableBtn" class="btn btn-lt-emerald" title="Download all files together (.md, Images, Excel & CSV)">
+                <i class="bi bi-box-seam me-1"></i>Download Everything (.zip)
+            </a>
+            <a asp-action="ExportExcel" asp-route-id="@Model.Document.Id" id="exportExcelBtn" class="btn btn-lt-outline">
+                <i class="bi bi-file-earmark-excel me-1 text-success"></i>Excel (.xlsx)
+            </a>
+            <a asp-action="ExportMarkdown" asp-route-id="@Model.Document.Id" id="exportMarkdownBtn" class="btn btn-lt-outline">
+                <i class="bi bi-file-earmark-text me-1 text-primary"></i>Markdown (.md)
+            </a>
+            <a asp-action="ExportCsv" asp-route-id="@Model.Document.Id" id="exportCsvBtn" class="btn btn-lt-outline">
+                <i class="bi bi-file-earmark-spreadsheet me-1"></i>CSV
+            </a>
+        </div>
+
+        <div class="lt-action-group">
+            <form asp-action="ReExtract" method="post" class="d-inline js-live-tool-form" data-job-title="Re-processing your document...">
+                @Html.AntiForgeryToken()
+                <input type="hidden" name="id" value="@Model.Document.Id" />
+                <input type="hidden" name="mode" value="2" />
+                <input type="hidden" name="jobId" class="js-live-job-id" value="" />
+                <button type="submit" class="btn btn-lt-outline" title="Run extraction again">
+                    <i class="bi bi-arrow-clockwise me-1"></i>Re-process
+                </button>
+            </form>
+            <a asp-action="ViewFile" asp-route-id="@Model.Document.Id" asp-route-download="true" class="btn btn-lt-outline">
+                <i class="bi bi-download me-1"></i>Original PDF
+            </a>
+            <a asp-action="Upload" class="btn btn-lt-royal">
+                <i class="bi bi-cloud-arrow-up me-1"></i>Upload PDF
+            </a>
+        </div>
     </div>
 </section>
 
-<!-- Horizontal Pill Tab Bar -->
-<div class="lt-pill-tabs-bar">
-    <ul class="nav nav-pills lt-tabs" id="contentTabs" role="tablist">
-        <li class="nav-item" role="presentation">
-            <button class="nav-link active" id="grid-tab" data-bs-toggle="tab" data-bs-target="#grid-pane" type="button" role="tab">
-                <i class="bi bi-table"></i>
-                <span>Position-Exact CSV (@Model.Pages.Count Pages)</span>
-            </button>
-        </li>
-        <li class="nav-item" role="presentation">
-            <button class="nav-link" id="raw-tab" data-bs-toggle="tab" data-bs-target="#raw-pane" type="button" role="tab">
-                <i class="bi bi-code-square"></i>
-                <span>Monospace Plaintext</span>
-            </button>
-        </li>
-        <li class="nav-item" role="presentation">
-            <button class="nav-link" id="struck-tab" data-bs-toggle="tab" data-bs-target="#struck-pane" type="button" role="tab">
-                <i class="bi bi-type-strikethrough"></i>
-                <span>Strikethroughs (@totalCrossedOutRows)</span>
-            </button>
-        </li>
-        <li class="nav-item" role="presentation">
-            <button class="nav-link" id="images-tab" data-bs-toggle="tab" data-bs-target="#images-pane" type="button" role="tab">
-                <i class="bi bi-images"></i>
-                <span>Extracted Images (@totalImages)</span>
-            </button>
-        </li>
-        <li class="nav-item" role="presentation">
-            <button class="nav-link" id="pdf-tab" data-bs-toggle="tab" data-bs-target="#pdf-pane" type="button" role="tab">
-                <i class="bi bi-file-pdf"></i>
-                <span>Original PDF Viewer</span>
-            </button>
-        </li>
-    </ul>
-
-    @if (totalCrossedOutRows > 0)
-    {
-        <div class="d-flex align-items-center gap-2">
-            <div class="btn-group btn-group-sm" role="group" id="gridFilterGroup">
-                <button type="button" class="btn btn-outline-secondary active" data-filter="all">All Rows</button>
-                <button type="button" class="btn btn-outline-secondary" data-filter="active">Active Only</button>
-                <button type="button" class="btn btn-outline-secondary" data-filter="struck">Crossed-Out Only</button>
-            </div>
+<div id="detailsLiveProgressBanner" class="alert alert-primary border d-none mb-3 py-2 px-3 small">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <div class="d-flex flex-wrap align-items-center gap-2">
+            <span class="spinner-border spinner-border-sm text-primary" role="status"></span>
+            <strong id="detailsLiveTitle">Working on your document...</strong>
+            <span class="text-dark" id="detailsLivePageText"></span>
         </div>
-    }
+        <span class="badge bg-dark" id="detailsLiveTimer">00:00</span>
+    </div>
 </div>
 
-<!-- Full-Width Tab Content -->
+<!-- Simple Navigation Tabs -->
+<div class="lt-pill-tabs-bar">
+    <div class="lt-tab-scroll">
+        <ul class="nav nav-pills lt-tabs flex-nowrap" id="contentTabs" role="tablist">
+            <li class="nav-item" role="presentation">
+                <button class="nav-link active text-nowrap" id="grid-tab" data-bs-toggle="tab" data-bs-target="#grid-pane" type="button" role="tab">
+                    <i class="bi bi-table"></i>
+                    <span>Document View (@Model.Pages.Count)</span>
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link text-nowrap" id="md-tab" data-bs-toggle="tab" data-bs-target="#md-pane" type="button" role="tab">
+                    <i class="bi bi-file-earmark-richtext"></i>
+                    <span>Markdown (.md)</span>
+                </button>
+            </li>
+            @if (totalCrossedOutRows > 0)
+            {
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link text-nowrap" id="struck-tab" data-bs-toggle="tab" data-bs-target="#struck-pane" type="button" role="tab">
+                        <i class="bi bi-type-strikethrough"></i>
+                        <span>Crossed-Out (@totalCrossedOutRows)</span>
+                    </button>
+                </li>
+            }
+            <li class="nav-item" role="presentation">
+                <button class="nav-link text-nowrap" id="images-tab" data-bs-toggle="tab" data-bs-target="#images-pane" type="button" role="tab">
+                    <i class="bi bi-images"></i>
+                    <span>Images (@totalImages)</span>
+                </button>
+            </li>
+            <li class="nav-item" role="presentation">
+                <button class="nav-link text-nowrap" id="pdf-tab" data-bs-toggle="tab" data-bs-target="#pdf-pane" type="button" role="tab">
+                    <i class="bi bi-file-pdf"></i>
+                    <span>Original PDF</span>
+                </button>
+            </li>
+        </ul>
+    </div>
+
+    <div class="d-flex flex-wrap align-items-center gap-2">
+        @if (pagesWithImagesCount > 0)
+        {
+            <div class="btn-group btn-group-sm" role="group" id="pageFilterGroup">
+                <button type="button" class="btn btn-outline-primary active" data-page-filter="all">All Pages</button>
+                <button type="button" class="btn btn-outline-primary" data-page-filter="with-images">With Images (@pagesWithImagesCount)</button>
+            </div>
+        }
+        @if (totalCrossedOutRows > 0)
+        {
+            <div class="btn-group btn-group-sm" role="group" id="gridFilterGroup">
+                <button type="button" class="btn btn-outline-secondary active" data-filter="all">Show All</button>
+                <button type="button" class="btn btn-outline-secondary" data-filter="active">Hide Crossed-Out</button>
+                <button type="button" class="btn btn-outline-secondary" data-filter="struck">Crossed-Out Only</button>
+            </div>
+        }
+    </div>
+</div>
+
+@if (usePagination)
+{
+    int startPg = (currentUiBatch - 1) * uiPageSize + 1;
+    int endPg = Math.Min(Model.Pages.Count, currentUiBatch * uiPageSize);
+    <div class="alert alert-light border d-flex flex-wrap justify-content-between align-items-center gap-2 py-2 px-3 mb-3 small">
+        <div>
+            Showing pages <strong>@startPg–@endPg</strong> of <strong>@Model.Pages.Count</strong>
+            <span class="text-muted ms-1">(Downloads always include all @Model.Pages.Count pages)</span>
+        </div>
+        <div class="d-flex align-items-center gap-1">
+            @if (currentUiBatch > 1)
+            {
+                <a asp-action="Details" asp-route-id="@Model.Document.Id" asp-route-uiPage="@(currentUiBatch - 1)" class="btn btn-sm btn-outline-secondary py-0 px-2">Previous</a>
+            }
+            <select class="form-select form-select-sm py-0" style="width: auto;" onchange="location.href='@Url.Action("Details", "Pdf", new { id = Model.Document.Id })?uiPage=' + this.value;">
+                @for (int b = 1; b <= totalUiBatches; b++)
+                {
+                    int bStart = (b - 1) * uiPageSize + 1;
+                    int bEnd = Math.Min(Model.Pages.Count, b * uiPageSize);
+                    <option value="@b" selected="@(b == currentUiBatch)">Pages @bStart–@bEnd</option>
+                }
+            </select>
+            @if (currentUiBatch < totalUiBatches)
+            {
+                <a asp-action="Details" asp-route-id="@Model.Document.Id" asp-route-uiPage="@(currentUiBatch + 1)" class="btn btn-sm btn-outline-secondary py-0 px-2">Next</a>
+            }
+        </div>
+    </div>
+}
+
 <div class="tab-content">
-    <!-- 1. Position-Exact CSV Tab -->
+    <!-- 1. Clean Structured Document View -->
     <div class="tab-pane fade show active" id="grid-pane" role="tabpanel">
         @if (!syncedPages.Any())
         {
-            <div class="lt-studio-card p-4 text-muted">No structured rows were extracted.</div>
+            <div class="lt-studio-card p-4 text-muted">No text or tables were found on this document.</div>
         }
         else
         {
@@ -229,113 +313,244 @@
                 var colMap = item.ColMap;
                 var headerRow = csvRows.Count > 0 ? csvRows[0] : new List<string>();
                 int descColIdx = headerRow.FindIndex(h => h.Contains("description", StringComparison.OrdinalIgnoreCase));
-                int pageStruckCount = csvRows.Skip(1).Count(r => r.Any(c => HasStrikethrough(c)));
-                bool isVerified = csvRows.Count > 0 && p.WordCount > 0;
+                var pagePhotos = (p.Images ?? new List<PdfSolverMvc.Models.PdfExtractedImage>())
+                    .Where(i => i.IsMeaningfulPhoto && !string.IsNullOrWhiteSpace(i.RelativeFileName))
+                    .ToList();
+                var renderedOnPage = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-                <div class="lt-studio-card mb-4 overflow-hidden">
+                <div class="lt-studio-card mb-4 overflow-hidden lt-page-card" data-has-images="@(pagePhotos.Count > 0 ? "true" : "false")">
                     <div class="card-header bg-white py-3 px-4 d-flex flex-wrap justify-content-between align-items-center gap-2 border-bottom">
-                        <span class="fw-bold text-dark fs-6">Page @p.PageNumber &mdash; Column-Aligned Grid</span>
+                        <span class="fw-bold text-dark fs-6">Page @p.PageNumber</span>
                         <div class="d-flex flex-wrap align-items-center gap-2 small">
-                            <span class="badge bg-dark text-white">@p.ExtractionType</span>
-                            <span class="badge bg-info bg-opacity-10 text-dark border border-info border-opacity-25">
-                                <i class="bi bi-wrench-adjustable me-1"></i>@p.GetToolName(modelUsed)
-                            </span>
-                            <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
-                                @pageStruckCount strikethroughs
-                            </span>
-                            <span class="text-muted">@csvRows.Count rows &middot; @p.WordCount words</span>
-                            @if (isVerified)
+                            @if (pagePhotos.Count > 0)
                             {
-                                <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
-                                    <i class="bi bi-check-circle-fill me-1"></i>Verified
+                                <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
+                                    <i class="bi bi-image me-1"></i>@pagePhotos.Count @(pagePhotos.Count == 1 ? "image" : "images")
                                 </span>
                             }
-                            else
-                            {
-                                <span class="badge bg-warning bg-opacity-25 text-dark border border-warning">
-                                    <i class="bi bi-exclamation-circle me-1"></i>Visual Review Required
-                                </span>
-                            }
+                            <span class="text-muted">@csvRows.Count @(csvRows.Count == 1 ? "row" : "rows")</span>
                         </div>
                     </div>
 
-                    @if (!string.IsNullOrWhiteSpace(p.ExtractionNotes))
+                    @if (csvRows.Count > 0)
                     {
-                        <div class="px-4 py-2 bg-light border-bottom small text-muted">
-                            <i class="bi bi-info-circle me-1"></i>@p.ExtractionNotes
+                        <div class="lt-excel-grid-wrapper">
+                            <table class="lt-excel-grid grid-table">
+                                @if (headerRow.Count > 0)
+                                {
+                                    <thead>
+                                        <tr>
+                                            @for (int cIdx = 0; cIdx < headerRow.Count; cIdx++)
+                                            {
+                                                <th class="@(cIdx == descColIdx ? "col-desc" : "")">@RenderCellWithImages(headerRow[cIdx], p, 0, cIdx, colMap, renderedOnPage)</th>
+                                            }
+                                        </tr>
+                                    </thead>
+                                }
+                                <tbody>
+                                    @for (int rIdx = 1; rIdx < csvRows.Count; rIdx++)
+                                    {
+                                        var row = csvRows[rIdx];
+                                        bool rowHasStruck = row.Any(c => HasStrikethrough(c));
+                                        bool rowAllStruck = row.Count > 0 && row.All(c => IsEntirelyStruck(c));
+
+                                        <tr data-has-struck="@(rowHasStruck ? "true" : "false")" data-all-struck="@(rowAllStruck ? "true" : "false")">
+                                            @for (int cIdx = 0; cIdx < row.Count; cIdx++)
+                                            {
+                                                var rawCell = row[cIdx];
+                                                bool isCellStruck = IsEntirelyStruck(rawCell);
+                                                var classes = $"{(isCellStruck ? "struck-cell" : "")} {(cIdx == descColIdx ? "col-desc" : "")}".Trim();
+                                                <td class="@classes">@RenderCellWithImages(rawCell, p, rIdx, cIdx, colMap, renderedOnPage)</td>
+                                            }
+                                        </tr>
+                                    }
+                                </tbody>
+                            </table>
                         </div>
                     }
 
-                    <div class="lt-excel-grid-wrapper">
-                        <table class="lt-excel-grid grid-table">
-                            @if (headerRow.Count > 0)
-                            {
-                                <thead>
-                                    <tr>
-                                        @for (int cIdx = 0; cIdx < headerRow.Count; cIdx++)
-                                        {
-                                            var hText = headerRow[cIdx];
-                                            <th class="@(cIdx == descColIdx ? "col-desc" : "") lt-cm-cell"
-                                                role="button"
-                                                title="Click to edit or save a Correction Memory rule"
-                                                data-cell-raw="@hText"
-                                                data-cell-col="@hText.Replace("~~", "").Trim()"
-                                                data-is-header="true">@RenderCellWithImages(hText, p, 0, cIdx, colMap)</th>
-                                        }
-                                    </tr>
-                                </thead>
-                            }
-                            <tbody>
-                                @for (int rIdx = 1; rIdx < csvRows.Count; rIdx++)
+                    @{
+                        var extraPageImages = pagePhotos.Where(i => !renderedOnPage.Contains(i.ImageId)).ToList();
+                    }
+                    @if (extraPageImages.Count > 0)
+                    {
+                        <div class="px-4 py-3 bg-light border-top">
+                            <div class="small fw-semibold text-secondary mb-2">
+                                <i class="bi bi-images me-1"></i>Pictures &amp; Diagrams (@extraPageImages.Count)
+                            </div>
+                            <div class="d-flex flex-wrap gap-3">
+                                @foreach (var img in extraPageImages)
                                 {
-                                    var row = csvRows[rIdx];
-                                    bool rowHasStruck = row.Any(c => HasStrikethrough(c));
-                                    bool rowAllStruck = row.Count > 0 && row.All(c => IsEntirelyStruck(c));
-
-                                    <tr data-has-struck="@(rowHasStruck ? "true" : "false")" data-all-struck="@(rowAllStruck ? "true" : "false")">
-                                        @for (int cIdx = 0; cIdx < row.Count; cIdx++)
+                                    var imgUrl = Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName }) ?? "#";
+                                    var rawCap = string.IsNullOrWhiteSpace(img.NearbyCaption) ? $"Image on Page {p.PageNumber}" : img.NearbyCaption;
+                                    var jsUrl = System.Text.Json.JsonSerializer.Serialize(imgUrl);
+                                    var jsTitle = System.Text.Json.JsonSerializer.Serialize(rawCap);
+                                    var jsMeta = System.Text.Json.JsonSerializer.Serialize($"Page {p.PageNumber}");
+                                    <div class="bg-white border rounded p-2 d-flex flex-column justify-content-between" style="max-width:260px;">
+                                        <a href="@imgUrl" onclick="event.preventDefault();openCsvImageLightbox(@jsUrl,@jsTitle,@jsMeta);" class="d-block text-center mb-2">
+                                            <img src="@imgUrl" alt="@rawCap" loading="lazy" style="max-height:140px;max-width:240px;object-fit:contain;" />
+                                        </a>
+                                        @if (!string.IsNullOrWhiteSpace(img.NearbyCaption))
                                         {
-                                            var rawCell = row[cIdx];
-                                            var colHdr = cIdx < headerRow.Count ? headerRow[cIdx].Replace("~~", "").Trim() : string.Empty;
-                                            bool isCellStruck = IsEntirelyStruck(rawCell);
-                                            var classes = $"{(isCellStruck ? "struck-cell" : "")} {(cIdx == descColIdx ? "col-desc" : "")} lt-cm-cell".Trim();
-                                            <td class="@classes"
-                                                role="button"
-                                                title="Click to fix or save a Correction Memory rule"
-                                                data-cell-raw="@rawCell"
-                                                data-cell-col="@colHdr"
-                                                data-is-header="false">@RenderCellWithImages(rawCell, p, rIdx, cIdx, colMap)</td>
+                                            <div class="small text-muted text-truncate" title="@img.NearbyCaption">@img.NearbyCaption</div>
                                         }
-                                    </tr>
+                                    </div>
                                 }
-                            </tbody>
-                        </table>
-                    </div>
+                            </div>
+                        </div>
+                    }
                 </div>
             }
         }
     </div>
 
-    <!-- 2. Monospace Plaintext Tab -->
-    <div class="tab-pane fade" id="raw-pane" role="tabpanel">
-        <div class="lt-studio-card p-4 bg-dark text-light border-0">
-            <pre class="mb-0 text-light" style="white-space: pre-wrap; font-size: 0.84rem;">@RenderMarkup(Model.Document.RawExtractedText)</pre>
+    <!-- 2. Formatted Markdown Preview -->
+    <div class="tab-pane fade" id="md-pane" role="tabpanel">
+        @{
+            var mdDownloadName = $"{System.IO.Path.GetFileNameWithoutExtension(Model.Document.OriginalFileName)}.md";
+            var mdSourceText = CsvExportService.BuildMarkdownDocument(Model.Document.OriginalFileName, Model.Pages, excludeStruck: false, includeImageReferences: true);
+        }
+        <style>
+            .lt-md-viewer-shell { background: #f5f5f5; border: 1px solid #e2e8f0; border-radius: 10px; padding: 20px; }
+            .lt-md-doc { background: #ffffff; max-width: 1100px; margin: 0 auto; border: 1px solid #e5e7eb; border-radius: 8px; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.04); padding: 28px 36px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #24292f; font-size: 0.92rem; line-height: 1.5; }
+            .lt-md-doc h2.lt-md-page-heading { font-size: 0.95rem; font-weight: 600; color: #4b5563; margin: 1.5rem 0 0.5rem 0; padding-bottom: 0.35rem; border-bottom: 1px solid #e5e7eb; }
+            .lt-md-doc h2.lt-md-page-heading:first-child { margin-top: 0; }
+            .lt-md-table-wrap { overflow-x: auto; margin-bottom: 1.25rem; }
+            .lt-md-table { width: 100%; border-collapse: collapse; font-size: 0.89rem; }
+            .lt-md-table thead th { border-bottom: 2px solid #d1d5db; padding: 9px 14px; font-weight: 600; color: #374151; text-align: left; white-space: nowrap; }
+            .lt-md-table tbody td { border-bottom: 1px solid #e5e7eb; padding: 10px 14px; vertical-align: middle; color: #24292f; }
+            .lt-md-table tbody tr:hover td { background-color: #f9fafb; }
+            .lt-md-table tbody tr.lt-md-struck-row td { background-color: #fef2f2; }
+            .lt-md-prose-line { margin-bottom: 0.6rem; color: #24292f; }
+        </style>
+
+        <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3 px-1">
+            <span class="fw-bold text-dark small"><i class="bi bi-file-earmark-richtext text-primary me-1"></i>@mdDownloadName</span>
+            <div class="d-flex flex-wrap align-items-center gap-2">
+                <div class="btn-group btn-group-sm" role="group">
+                    <button type="button" class="btn btn-outline-primary active" id="mdRenderedModeBtn">
+                        <i class="bi bi-eye me-1"></i>Formatted View
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary" id="mdRawModeBtn">
+                        <i class="bi bi-code me-1"></i>Plain Text
+                    </button>
+                </div>
+                <button type="button" class="btn btn-sm btn-outline-secondary" id="copyMdSourceBtn">
+                    <i class="bi bi-clipboard me-1"></i>Copy
+                </button>
+                <a asp-action="ExportMarkdown" asp-route-id="@Model.Document.Id" id="mdPaneDownloadBtn" class="btn btn-sm btn-lt-emerald">
+                    <i class="bi bi-download me-1"></i>Download .md
+                </a>
+            </div>
+        </div>
+
+        <div id="mdRenderedView" class="lt-md-viewer-shell">
+            <div class="lt-md-doc">
+                <h1 class="h4 fw-bold mb-3 pb-2 border-bottom">@System.IO.Path.GetFileNameWithoutExtension(Model.Document.OriginalFileName)</h1>
+                @foreach (var item in syncedPages)
+                {
+                    var p = item.Page;
+                    var mdBlocks = CsvExportService.BuildMarkdownBlocksForPage(p, excludeStruck: false, includeImageReferences: true);
+                    if (mdBlocks.Count == 0) continue;
+
+                    if (Model.Pages.Count > 1)
+                    {
+                        <h2 class="lt-md-page-heading">Page @p.PageNumber</h2>
+                    }
+
+                    foreach (var blk in mdBlocks)
+                    {
+                        if (blk.Kind == CsvExportService.MarkdownBlockKind.Heading && !string.IsNullOrWhiteSpace(blk.Text))
+                        {
+                            <h3 class="lt-md-section-heading">@RenderMarkup(blk.Text, p)</h3>
+                        }
+                        else if (blk.Kind == CsvExportService.MarkdownBlockKind.Paragraph && !string.IsNullOrWhiteSpace(blk.Text))
+                        {
+                            var para = blk.Text.Trim();
+                            bool isBoldPara = para.StartsWith("**") && para.EndsWith("**") && para.Length > 4;
+                            <p class="lt-md-prose-line @(isBoldPara ? "fw-semibold text-dark" : "")">@RenderMarkup(isBoldPara ? para[2..^2] : para, p)</p>
+                        }
+                        else if (blk.Kind == CsvExportService.MarkdownBlockKind.Image && blk.Image != null && !string.IsNullOrWhiteSpace(blk.Image.RelativeFileName))
+                        {
+                            var img = blk.Image;
+                            var imgUrl = Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName }) ?? "#";
+                            var rawCap = string.IsNullOrWhiteSpace(blk.Text)
+                                ? (string.IsNullOrWhiteSpace(img.NearbyCaption) ? $"Image on Page {p.PageNumber}" : img.NearbyCaption)
+                                : blk.Text.Trim('*');
+                            var jsUrl = System.Text.Json.JsonSerializer.Serialize(imgUrl);
+                            var jsTitle = System.Text.Json.JsonSerializer.Serialize(rawCap);
+                            var jsMeta = System.Text.Json.JsonSerializer.Serialize($"Page {p.PageNumber}");
+                            <figure class="lt-md-figure">
+                                <img src="@imgUrl" alt="@rawCap" loading="lazy" onclick="openCsvImageLightbox(@Html.Raw(jsUrl),@Html.Raw(jsTitle),@Html.Raw(jsMeta));" />
+                                <figcaption>@rawCap</figcaption>
+                            </figure>
+                        }
+                        else if (blk.Kind == CsvExportService.MarkdownBlockKind.Table && blk.HeaderRow != null && blk.BodyRows != null)
+                        {
+                            int tblCols = blk.HeaderRow.Count;
+                            <div class="lt-md-table-wrap">
+                                <table class="lt-md-table">
+                                    <thead>
+                                        <tr>
+                                            @for (int cIdx = 0; cIdx < tblCols; cIdx++)
+                                            {
+                                                <th>@RenderMarkup(blk.HeaderRow[cIdx], p)</th>
+                                            }
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var row in blk.BodyRows)
+                                        {
+                                            var rowStruck = row.Any(c => HasStrikethrough(c));
+                                            var allStruck = row.Where(c => !string.IsNullOrWhiteSpace(c)).Any() && row.Where(c => !string.IsNullOrWhiteSpace(c)).All(c => IsEntirelyStruck(c));
+                                            <tr class="@(allStruck ? "lt-md-struck-row" : "")"
+                                                data-has-struck="@(rowStruck ? "true" : "false")"
+                                                data-all-struck="@(allStruck ? "true" : "false")">
+                                                @for (int cIdx = 0; cIdx < tblCols; cIdx++)
+                                                {
+                                                    var val = cIdx < row.Count ? row[cIdx] : string.Empty;
+                                                    <td>
+                                                        @if (!string.IsNullOrEmpty(val) && val.Contains('\n'))
+                                                        {
+                                                            var parts = val.Replace("\r\n", "\n").Split('\n', StringSplitOptions.RemoveEmptyEntries);
+                                                            for (int li = 0; li < parts.Length; li++)
+                                                            {
+                                                                if (li > 0) { <br /> }
+                                                                @RenderMarkup(parts[li].Trim(), p)
+                                                            }
+                                                        }
+                                                        else
+                                                        {
+                                                            @RenderMarkup(val, p)
+                                                        }
+                                                    </td>
+                                                }
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        }
+                    }
+                }
+            </div>
+        </div>
+
+        <div id="mdRawView" class="d-none">
+            <div class="lt-studio-card p-3 bg-dark text-light border-0">
+                <pre class="mb-0 text-light" id="mdRawSourcePre" style="white-space: pre-wrap; font-size: 0.83rem;">@mdSourceText</pre>
+            </div>
         </div>
     </div>
 
-    <!-- 3. Strikethroughs Tab (Single Source of Truth synced with Position-Exact CSV & .csv export) -->
-    <div class="tab-pane fade" id="struck-pane" role="tabpanel">
-        @if (totalCrossedOutRows == 0)
-        {
-            <div class="lt-studio-card p-4 text-muted">No struck-through rows were detected in this document.</div>
-        }
-        else
-        {
-            foreach (var item in syncedPages)
+    @if (totalCrossedOutRows > 0)
+    {
+        <!-- 3. Crossed-Out Revisions Tab -->
+        <div class="tab-pane fade" id="struck-pane" role="tabpanel">
+            @foreach (var item in syncedPages)
             {
                 var p = item.Page;
                 var csvRows = item.Rows;
-                var colMap = item.ColMap;
                 var struckRows = csvRows.Skip(1).Where(r => r.Any(c => HasStrikethrough(c))).ToList();
                 if (!struckRows.Any()) continue;
                 var headerRow = csvRows.Count > 0 ? csvRows[0] : new List<string>();
@@ -343,10 +558,8 @@
 
                 <div class="lt-studio-card mb-4 overflow-hidden">
                     <div class="card-header bg-white py-3 px-4 d-flex justify-content-between align-items-center border-bottom">
-                        <span class="fw-bold text-dark fs-6">Page @p.PageNumber &mdash; Struck-Through Rows</span>
-                        <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">
-                            @struckRows.Count strikethroughs
-                        </span>
+                        <span class="fw-bold text-dark fs-6">Page @p.PageNumber &mdash; Crossed-Out Rows</span>
+                        <span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25">@struckRows.Count item(s)</span>
                     </div>
                     <div class="lt-excel-grid-wrapper">
                         <table class="lt-excel-grid">
@@ -379,35 +592,34 @@
                     </div>
                 </div>
             }
-        }
-    </div>
+        </div>
+    }
 
     <!-- 4. Extracted Images Tab -->
     <div class="tab-pane fade" id="images-pane" role="tabpanel">
         @if (totalImages == 0)
         {
             <div class="lt-studio-card p-4 text-muted">
-                No separate embedded raster images were detected in this PDF. Vector-drawn schematics remain part of the page graphics and can be viewed in the <strong>Original PDF Viewer</strong> tab.
+                No standalone photos or diagrams were found on these pages.
             </div>
         }
         else
         {
             <div class="row g-3">
-                @foreach (var p in Model.Pages)
+                @foreach (var p in visiblePages)
                 {
                     if (p.Images == null) continue;
-                    foreach (var img in p.Images)
+                    foreach (var img in p.Images.Where(i => i.IsMeaningfulPhoto))
                     {
                         <div class="col-md-6 col-lg-4">
                             <div class="lt-studio-card h-100 overflow-hidden d-flex flex-column">
                                 <div class="card-header bg-white py-2 px-3 d-flex justify-content-between align-items-center small border-bottom">
-                                    <span class="fw-bold">@img.ImageId <span class="text-muted fw-normal">(Page @img.PageNumber)</span></span>
-                                    <span class="badge bg-light text-dark border">@img.WidthPx &times; @img.HeightPx px</span>
+                                    <span class="fw-bold">Page @img.PageNumber</span>
                                 </div>
                                 <div class="card-body p-3 d-flex flex-column justify-content-between text-center flex-grow-1">
                                     <div class="p-3 border rounded bg-light mb-3 d-flex align-items-center justify-content-center" style="min-height: 170px;">
                                         <img src="@Url.Action("ViewImage", "Pdf", new { id = Model.Document.Id, fileName = img.RelativeFileName })"
-                                             alt="@img.ImageId"
+                                             alt="@(img.NearbyCaption ?? $"Page {img.PageNumber}")"
                                              loading="lazy"
                                              class="img-fluid"
                                              style="max-height: 220px; object-fit: contain;" />
@@ -415,23 +627,14 @@
                                     <div class="text-start small">
                                         @if (!string.IsNullOrWhiteSpace(img.NearbyCaption))
                                         {
-                                            <div class="mb-1"><strong>Caption:</strong> @img.NearbyCaption</div>
+                                            <div class="mb-2 text-dark">@img.NearbyCaption</div>
                                         }
-                                        <div class="text-muted mb-2">
-                                            <strong>Bounds:</strong> X=@img.BoundsLeft, Y=@img.BoundsBottom, W=@img.BoundsWidth, H=@img.BoundsHeight
-                                            @if (img.TargetRowIndex.HasValue && img.TargetColIndex.HasValue)
-                                            {
-                                                <span class="ms-1 badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
-                                                    Grid R@(img.TargetRowIndex.Value + 1) C@(img.TargetColIndex.Value + 1)
-                                                </span>
-                                            }
-                                        </div>
                                         <a asp-action="ViewImage"
                                            asp-route-id="@Model.Document.Id"
                                            asp-route-fileName="@img.RelativeFileName"
                                            asp-route-download="true"
                                            class="btn btn-sm btn-outline-primary w-100 fw-semibold">
-                                            <i class="bi bi-download me-1"></i>Download Image (PNG)
+                                            <i class="bi bi-download me-1"></i>Download Image
                                         </a>
                                     </div>
                                 </div>
@@ -452,118 +655,21 @@
     </div>
 </div>
 
-<!-- Correction Memory Modal -->
-<div class="modal fade" id="correctionMemoryModal" tabindex="-1" aria-labelledby="correctionMemoryModalLabel" aria-hidden="true">
-    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+<!-- Lightbox Modal for Images -->
+<div class="modal fade" id="csvImageLightboxModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
         <div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title fw-bold" id="correctionMemoryModalLabel">
-                    <i class="bi bi-journal-check text-primary me-2"></i>Correction Memory (Saved Offline Rules)
-                </h5>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            <div class="modal-header py-2">
+                <h6 class="modal-title fw-bold mb-0" id="csvLightboxTitle">Image Preview</h6>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
-            <div class="modal-body">
-                <form asp-action="SaveCorrectionRule" method="post" class="border rounded p-3 bg-light mb-3">
-                    @Html.AntiForgeryToken()
-                    <input type="hidden" name="docId" value="@Model.Document.Id" />
-                    <div class="row g-2">
-                        <div class="col-md-4">
-                            <label class="form-label small fw-semibold mb-1">Rule Type</label>
-                            <select name="ruleType" id="cmRuleType" class="form-select form-select-sm">
-                                <option value="0">Replace Text</option>
-                                <option value="1">Rename Header</option>
-                                <option value="2">Force Plain (Never Strikethrough)</option>
-                                <option value="3">Force Strikethrough</option>
-                                <option value="4">Deleted Row Keyword</option>
-                            </select>
-                        </div>
-                        <div class="col-md-8">
-                            <label class="form-label small fw-semibold mb-1">Column Filter <span class="text-muted fw-normal">(blank = all columns)</span></label>
-                            <input type="text" name="columnFilter" id="cmColFilter" class="form-control form-control-sm" placeholder="e.g. Material, Remarks, or leave blank" />
-                        </div>
-                        <div class="col-md-6">
-                            <label class="form-label small fw-semibold mb-1">Wrong / Find Text</label>
-                            <input type="text" name="findText" id="cmFindText" class="form-control form-control-sm" required placeholder="Exact text or keyword..." />
-                        </div>
-                        <div class="col-md-6" id="cmReplaceGroup">
-                            <label class="form-label small fw-semibold mb-1">Correct / Replace With</label>
-                            <input type="text" name="replaceWith" id="cmReplaceWith" class="form-control form-control-sm" placeholder="Replacement text..." />
-                        </div>
-                        <div class="col-12 d-flex justify-content-between align-items-center mt-2">
-                            <span class="text-muted small">Applies immediately to this PDF and automatically on all future uploads.</span>
-                            <button type="submit" class="btn btn-sm btn-primary fw-semibold">
-                                <i class="bi bi-plus-circle me-1"></i>Save Rule &amp; Apply
-                            </button>
-                        </div>
-                    </div>
-                </form>
-
-                <div class="d-flex justify-content-between align-items-center mb-2">
-                    <span class="fw-semibold small text-uppercase text-muted">Active &amp; Saved Rules (@Model.CorrectionRules.Count)</span>
-                    <form asp-action="ReapplyCorrections" asp-route-id="@Model.Document.Id" method="post" class="d-inline">
-                        @Html.AntiForgeryToken()
-                        <button type="submit" class="btn btn-sm btn-outline-success fw-semibold">
-                            <i class="bi bi-arrow-repeat me-1"></i>Re-apply Rules to This PDF
-                        </button>
-                    </form>
-                </div>
-
-                @if (!Model.CorrectionRules.Any())
-                {
-                    <div class="text-muted small py-3 text-center">No rules saved yet. Click any table cell or add one above.</div>
-                }
-                else
-                {
-                    <div class="table-responsive border rounded">
-                        <table class="table table-sm table-hover align-middle mb-0 small">
-                            <thead class="table-light">
-                                <tr>
-                                    <th>Type</th>
-                                    <th>Column</th>
-                                    <th>Find &rarr; Replace</th>
-                                    <th class="text-center">Hits</th>
-                                    <th class="text-end">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                @foreach (var rule in Model.CorrectionRules)
-                                {
-                                    <tr class="@(rule.Enabled ? "" : "opacity-50")">
-                                        <td><span class="badge bg-secondary">@rule.RuleType</span></td>
-                                        <td>@(string.IsNullOrWhiteSpace(rule.ColumnFilter) ? "All" : rule.ColumnFilter)</td>
-                                        <td>
-                                            <code>@rule.FindText</code>
-                                            @if (rule.RuleType is CorrectionRuleType.ReplaceText or CorrectionRuleType.RenameHeader)
-                                            {
-                                                <span class="mx-1">&rarr;</span>
-                                                <code>@(rule.ReplaceWith ?? "")</code>
-                                            }
-                                        </td>
-                                        <td class="text-center"><span class="badge bg-light text-dark border">@rule.HitCount</span></td>
-                                        <td class="text-end text-nowrap">
-                                            <form asp-action="ToggleCorrectionRule" method="post" class="d-inline">
-                                                @Html.AntiForgeryToken()
-                                                <input type="hidden" name="id" value="@rule.Id" />
-                                                <input type="hidden" name="docId" value="@Model.Document.Id" />
-                                                <button type="submit" class="btn btn-xs btn-sm @(rule.Enabled ? "btn-outline-success" : "btn-outline-secondary") py-0 px-2">
-                                                    @(rule.Enabled ? "On" : "Off")
-                                                </button>
-                                            </form>
-                                            <form asp-action="DeleteCorrectionRule" method="post" class="d-inline">
-                                                @Html.AntiForgeryToken()
-                                                <input type="hidden" name="id" value="@rule.Id" />
-                                                <input type="hidden" name="docId" value="@Model.Document.Id" />
-                                                <button type="submit" class="btn btn-xs btn-sm btn-outline-danger py-0 px-2" title="Delete rule">
-                                                    <i class="bi bi-trash"></i>
-                                                </button>
-                                            </form>
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
-                }
+            <div class="modal-body text-center bg-light p-3">
+                <img id="csvLightboxImg" src="" alt="Preview" class="img-fluid border rounded bg-white p-2" style="max-height:70vh;object-fit:contain;" />
+                <div class="small text-muted mt-2" id="csvLightboxMeta"></div>
+            </div>
+            <div class="modal-footer py-2">
+                <a id="csvLightboxOpenRaw" href="#" target="_blank" class="btn btn-sm btn-outline-primary">Open Full Image</a>
+                <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Close</button>
             </div>
         </div>
     </div>
@@ -571,54 +677,122 @@
 
 @section Scripts {
     <script>
+        window.openCsvImageLightbox = function (url, title, meta) {
+            const img = document.getElementById('csvLightboxImg');
+            const ttl = document.getElementById('csvLightboxTitle');
+            const metaEl = document.getElementById('csvLightboxMeta');
+            const rawLink = document.getElementById('csvLightboxOpenRaw');
+            if (img) img.src = url;
+            if (ttl) ttl.textContent = title || 'Image Preview';
+            if (metaEl) metaEl.textContent = meta || '';
+            if (rawLink) rawLink.href = url;
+            const modalEl = document.getElementById('csvImageLightboxModal');
+            if (modalEl && window.bootstrap) {
+                bootstrap.Modal.getOrCreateInstance(modalEl).show();
+            }
+        };
+
+        document.querySelectorAll('#pageFilterGroup button').forEach(btn => {
+            btn.addEventListener('click', function () {
+                document.querySelectorAll('#pageFilterGroup button').forEach(b => b.classList.remove('active'));
+                this.classList.add('active');
+                const mode = this.getAttribute('data-page-filter');
+                document.querySelectorAll('.lt-page-card').forEach(card => {
+                    card.style.display = (mode === 'with-images' && card.getAttribute('data-has-images') !== 'true') ? 'none' : '';
+                });
+            });
+        });
+
         document.querySelectorAll('#gridFilterGroup button').forEach(btn => {
             btn.addEventListener('click', function () {
                 document.querySelectorAll('#gridFilterGroup button').forEach(b => b.classList.remove('active'));
                 this.classList.add('active');
 
                 const mode = this.getAttribute('data-filter');
-                const rows = document.querySelectorAll('.grid-table tbody tr');
-                rows.forEach(r => {
+                document.querySelectorAll('.grid-table tbody tr, .lt-md-table tbody tr').forEach(r => {
                     const hasStruck = r.getAttribute('data-has-struck') === 'true';
                     const allStruck = r.getAttribute('data-all-struck') === 'true';
+                    if (mode === 'all') r.style.display = '';
+                    else if (mode === 'active') r.style.display = allStruck ? 'none' : '';
+                    else if (mode === 'struck') r.style.display = hasStruck ? '' : 'none';
+                });
 
-                    if (mode === 'all') {
-                        r.style.display = '';
-                    } else if (mode === 'active') {
-                        r.style.display = allStruck ? 'none' : '';
-                    } else if (mode === 'struck') {
-                        r.style.display = hasStruck ? '' : 'none';
-                    }
+                const excl = mode === 'active';
+                [
+                    { id: 'exportDeliverableBtn', base: '@Url.Action("ExportDeliverablePackage", new { id = Model.Document.Id })' },
+                    { id: 'exportCsvBtn', base: '@Url.Action("ExportCsv", new { id = Model.Document.Id })' },
+                    { id: 'exportExcelBtn', base: '@Url.Action("ExportExcel", new { id = Model.Document.Id })' },
+                    { id: 'exportMarkdownBtn', base: '@Url.Action("ExportMarkdown", new { id = Model.Document.Id })' },
+                    { id: 'mdPaneDownloadBtn', base: '@Url.Action("ExportMarkdown", new { id = Model.Document.Id })' }
+                ].forEach(cfg => {
+                    const el = document.getElementById(cfg.id);
+                    if (el) el.href = excl ? `${cfg.base}?excludeStruck=true` : cfg.base;
                 });
             });
         });
 
-        const cmRuleSelect = document.getElementById('cmRuleType');
-        const cmReplaceGroup = document.getElementById('cmReplaceGroup');
-        function syncCmReplaceVisibility() {
-            const val = cmRuleSelect?.value;
-            if (cmReplaceGroup) cmReplaceGroup.style.display = (val === '0' || val === '1') ? '' : 'none';
-        }
-        cmRuleSelect?.addEventListener('change', syncCmReplaceVisibility);
-        syncCmReplaceVisibility();
+        document.getElementById('mdRenderedModeBtn')?.addEventListener('click', function () {
+            this.classList.add('active', 'btn-outline-primary');
+            this.classList.remove('btn-outline-secondary');
+            const rawBtn = document.getElementById('mdRawModeBtn');
+            rawBtn?.classList.remove('active', 'btn-outline-primary');
+            rawBtn?.classList.add('btn-outline-secondary');
+            document.getElementById('mdRenderedView')?.classList.remove('d-none');
+            document.getElementById('mdRawView')?.classList.add('d-none');
+        });
 
-        document.querySelectorAll('.lt-cm-cell').forEach(cell => {
-            cell.addEventListener('click', function () {
-                const raw = (this.getAttribute('data-cell-raw') || '').replace(/~~/g, '').trim();
-                const col = this.getAttribute('data-cell-col') || '';
-                const isHdr = this.getAttribute('data-is-header') === 'true';
-                if (!raw) return;
+        document.getElementById('mdRawModeBtn')?.addEventListener('click', function () {
+            this.classList.add('active', 'btn-outline-primary');
+            this.classList.remove('btn-outline-secondary');
+            const rendBtn = document.getElementById('mdRenderedModeBtn');
+            rendBtn?.classList.remove('active', 'btn-outline-primary');
+            rendBtn?.classList.add('btn-outline-secondary');
+            document.getElementById('mdRenderedView')?.classList.add('d-none');
+            document.getElementById('mdRawView')?.classList.remove('d-none');
+        });
 
-                if (cmRuleSelect) cmRuleSelect.value = isHdr ? '1' : '0';
-                syncCmReplaceVisibility();
-                document.getElementById('cmColFilter').value = isHdr ? '' : col;
-                document.getElementById('cmFindText').value = raw;
-                document.getElementById('cmReplaceWith').value = raw;
+        document.getElementById('copyMdSourceBtn')?.addEventListener('click', function () {
+            const raw = document.getElementById('mdRawSourcePre')?.textContent || '';
+            if (!raw) return;
+            navigator.clipboard?.writeText(raw).then(() => {
+                const orig = this.innerHTML;
+                this.innerHTML = '<i class="bi bi-check2 me-1"></i>Copied!';
+                setTimeout(() => { this.innerHTML = orig; }, 1600);
+            }).catch(() => {});
+        });
 
-                const modalEl = document.getElementById('correctionMemoryModal');
-                if (modalEl && window.bootstrap) {
-                    bootstrap.Modal.getOrCreateInstance(modalEl).show();
-                }
+        document.querySelectorAll('.js-live-tool-form').forEach(form => {
+            form.addEventListener('submit', function () {
+                const jobInput = form.querySelector('.js-live-job-id');
+                const jobId = 're_' + Math.random().toString(36).substring(2, 10) + Date.now().toString(36);
+                if (jobInput) jobInput.value = jobId;
+
+                const banner = document.getElementById('detailsLiveProgressBanner');
+                const titleEl = document.getElementById('detailsLiveTitle');
+                const pageEl = document.getElementById('detailsLivePageText');
+                const timerEl = document.getElementById('detailsLiveTimer');
+                if (titleEl) titleEl.textContent = form.getAttribute('data-job-title') || 'Working...';
+                if (banner) banner.classList.remove('d-none');
+
+                const t0 = Date.now();
+                const tTimer = setInterval(() => {
+                    const sec = Math.floor((Date.now() - t0) / 1000);
+                    if (timerEl) timerEl.textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+                }, 1000);
+
+                const pTimer = setInterval(() => {
+                    fetch(`/Pdf/Progress?jobId=${jobId}`)
+                        .then(r => r.json())
+                        .then(d => {
+                            if (!d || !d.found) return;
+                            if (pageEl && d.totalPages > 0) pageEl.textContent = `Page ${d.currentPage} of ${d.totalPages}`;
+                            if (d.isComplete) {
+                                clearInterval(pTimer);
+                                clearInterval(tTimer);
+                            }
+                        })
+                        .catch(() => {});
+                }, 400);
             });
         });
     </script>

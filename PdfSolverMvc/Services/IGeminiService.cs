@@ -1,4 +1,26 @@
+using PdfSolverMvc.Models;
+
 namespace PdfSolverMvc.Services;
+
+public record ProposedCorrectionRule(
+    string RuleType,
+    string? ColumnFilter,
+    string FindText,
+    string? ReplaceWith,
+    string? Reason = null);
+
+public record ProposedVendorTemplate(
+    string Name,
+    string? MatchKeyword,
+    List<TemplateZoneRule> Zones);
+
+public record RuleProposalResult(
+    bool Success,
+    List<ProposedCorrectionRule> CorrectionRules,
+    ProposedVendorTemplate? Template,
+    string? Summary = null,
+    string? Error = null,
+    GeminiTokenUsage? Usage = null);
 
 public record GeminiTokenUsage(
     string ModelUsed,
@@ -56,4 +78,12 @@ public interface IGeminiService
         string compactPageText,
         string reason,
         CancellationToken cancellationToken = default);
+
+    Task<RuleProposalResult> ProposeRulesFromPageAsync(
+        string pdfFilePath,
+        int zeroBasedPageIndex,
+        string tablePreview,
+        IReadOnlyList<string> missingTokens,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(new RuleProposalResult(false, new(), null, Error: "Not supported by this provider."));
 }

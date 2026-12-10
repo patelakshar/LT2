@@ -16,15 +16,17 @@ builder.Logging.AddSimpleConsole(options =>
 
 builder.Services.AddControllersWithViews();
 
-// Allow large PDF uploads (up to 100 MB)
+// Allow large multi-hundred-page PDF uploads (up to 256 MB) and long extraction requests
 builder.Services.Configure<FormOptions>(options =>
 {
-    options.MultipartBodyLengthLimit = 104_857_600;
+    options.MultipartBodyLengthLimit = 268_435_456;
 });
 
 builder.WebHost.ConfigureKestrel(options =>
 {
-    options.Limits.MaxRequestBodySize = 104_857_600;
+    options.Limits.MaxRequestBodySize = 268_435_456;
+    options.Limits.KeepAliveTimeout = TimeSpan.FromMinutes(10);
+    options.Limits.RequestHeadersTimeout = TimeSpan.FromMinutes(2);
 });
 
 // Support reverse proxies (Render, Fly.io, Railway, Azure) terminating HTTPS
@@ -58,8 +60,13 @@ builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlite(connectionString));
 
 builder.Services.AddSingleton<OpenCvVerificationService>();
+builder.Services.AddSingleton<RustWorkerService>();
+builder.Services.AddSingleton<PopplerService>();
+builder.Services.AddSingleton<JavaPdfBoxService>();
+builder.Services.AddSingleton<TabulaJavaService>();
+builder.Services.AddSingleton<PythonWorkerService>();
+builder.Services.AddSingleton<TesseractService>();
 builder.Services.AddSingleton<IPaddleLocalService, PaddleLocalService>();
-builder.Services.AddHttpClient<LocalLlmVlmService>();
 builder.Services.AddHttpClient<IGeminiService, GeminiService>();
 builder.Services.AddScoped<IPdfExtractionService, PdfExtractionService>();
 builder.Services.AddSingleton<ExtractionProgressTracker>();
@@ -67,6 +74,10 @@ builder.Services.AddScoped<ExcelExportService>();
 builder.Services.AddScoped<CsvExportService>();
 builder.Services.AddScoped<ExportService>();
 builder.Services.AddScoped<CorrectionMemoryService>();
+builder.Services.AddScoped<VendorTemplateService>();
+builder.Services.AddScoped<ToolRoutingRuleService>();
+builder.Services.AddScoped<AiRuleLearnerService>();
+builder.Services.AddScoped<SmartMemoryService>();
 
 var app = builder.Build();
 
@@ -99,7 +110,11 @@ using (var scope = app.Services.CreateScope())
         "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"InputTokens\" INTEGER NOT NULL DEFAULT 0;",
         "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"OutputTokens\" INTEGER NOT NULL DEFAULT 0;",
         "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"ThinkingTokens\" INTEGER NOT NULL DEFAULT 0;",
-        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"TotalTokens\" INTEGER NOT NULL DEFAULT 0;"
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"TotalTokens\" INTEGER NOT NULL DEFAULT 0;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"LayoutProfile\" TEXT NULL;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"StructuralConfidence\" REAL NULL;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"MemoryAuditJson\" TEXT NULL;",
+        "ALTER TABLE \"PdfDocuments\" ADD COLUMN \"PendingSuggestionsJson\" TEXT NULL;"
     };
     foreach (var alterSql in tokenColumns)
     {
@@ -111,6 +126,8 @@ using (var scope = app.Services.CreateScope())
     }
 
     CorrectionMemoryService.EnsureSchemaAndSeed(db);
+    VendorTemplateService.EnsureSchema(db);
+    ToolRoutingRuleService.EnsureSchemaAndSeed(db);
 }
 
 var configuredUploadFolder = app.Configuration["Storage:UploadFolder"] ?? "UploadedPdfs";

@@ -49,10 +49,14 @@ public static class PdfDatasheetExtractor
             return false;
         }
 
-        // Confirm vertical center panel split near middle of page [0.42W .. 0.65W] AND dotted/form layout
+        // Confirm vertical center panel split near middle of page [0.42W .. 0.65W] AND dotted/form/checkbox layout
         double totalAnchorSpan = rowNumberAnchors[0].Top - rowNumberAnchors[^1].Bottom;
         double centerCoverage = MeasureVerticalCoverageInRange(vSegs, page.Width * 0.42, page.Width * 0.65);
-        if (totalAnchorSpan < page.Height * 0.35 || centerCoverage < totalAnchorSpan * 0.35 || dashedHorizontalCount < 10)
+        int solidHorizontalCount = hSegs.Count(h => h.XRight - h.XLeft >= 18.0);
+        int tinySquareCheckboxCount = CountTinyVectorCheckboxes(page);
+        bool hasFormStructure = dashedHorizontalCount >= 10 ||
+                                (solidHorizontalCount >= 25 && tinySquareCheckboxCount >= 8);
+        if (totalAnchorSpan < page.Height * 0.35 || centerCoverage < totalAnchorSpan * 0.35 || !hasFormStructure)
         {
             return false;
         }
@@ -66,9 +70,25 @@ public static class PdfDatasheetExtractor
             return false;
         }
 
-        // Convert tiny embedded raster & vector radio/checkbox icons (○ / ◎ / ●) into inline Unicode symbols
+        // Remove extreme top/bottom running ISO/API/IHS boilerplate stamps outside the datasheet grid
+        words = words.Where(w =>
+        {
+            var t = w.Text.Replace("~~", "").Trim();
+            if (w.Bottom >= page.Height * 0.935 || w.Top <= page.Height * 0.065)
+            {
+                if (t is "ISO" or "API" or "Standard" or "610" or "/" or "13709" or "13709:2003(E)" or "Copyright" or "American" or "Petroleum" or "Institute" or "©" or "2003" or "—" or "All" or "rights" or "reserved" or "Provided" or "by" or "IHS" or "under" or "license" or "with")
+                    return false;
+                if ((w.Bottom >= page.Height * 0.935 || w.Top <= page.Height * 0.025 || w.Left >= page.Width * 0.12) &&
+                    (PureIntRegex.IsMatch(t) || Regex.IsMatch(t, @"^\d{3}$")))
+                    return false;
+            }
+            return true;
+        }).ToList();
+
+        // Convert tiny embedded raster & vector radio/checkbox icons (○ / ◎ / ● / ☐ / ☒) into inline Unicode symbols
         InjectTinyRasterCircleSymbols(page, words);
         InjectTinyVectorCircleSymbols(page, words);
+        InjectTinyVectorCheckboxSymbols(page, words);
 
         double bodyTopY = rowNumberAnchors[0].Top + 3.5;
         double bodyBotY = rowNumberAnchors[^1].Bottom - 6.0;
@@ -77,8 +97,8 @@ public static class PdfDatasheetExtractor
         double leftContentStartX = hasSeparateNoteCol ? noteGutterRightX : numGutterRightX;
         double revGutterLeftX = FindRightRevisionGutterX(vSegs, words, page.Width, bodyTopY);
 
-        var headerWords = words.Where(w => (w.Bottom + w.Top) / 2.0 > bodyTopY).ToList();
-        var bodyWords = words.Where(w => (w.Bottom + w.Top) / 2.0 <= bodyTopY && (w.Bottom + w.Top) / 2.0 >= bodyBotY - 12.0).ToList();
+        var headerWords = words.Where(w => (w.Bottom + w.Top) / 2.0 > bodyTopY && w.Bottom < page.Height * 0.992).ToList();
+        var bodyWords = words.Where(w => (w.Bottom + w.Top) / 2.0 <= bodyTopY && (w.Bottom + w.Top) / 2.0 >= bodyBotY - 18.0 && w.Top > page.Height * 0.030).ToList();
 
         // Identify structural sub-table column groups strictly inside Left or Right panel (excluding gutter/center dividers)
         var leftSubTables = DetectSubTableBands(vSegs, bodyWords, isLeftPanel: true, page.Width, bodyTopY, leftContentStartX, revGutterLeftX);
@@ -476,6 +496,101 @@ public static class PdfDatasheetExtractor
         }
     }
 
+    private static int CountTinyVectorCheckboxes(Page page)
+    {
+        int count = 0;
+        foreach (var path in PdfPigStrikethroughService.GetPagePaths(page) ?? Array.Empty<UglyToad.PdfPig.Graphics.PdfPath>())
+        {
+            foreach (var sp in path)
+            {
+                if (sp.Commands.Any(c => c is PdfSubpath.BezierCurve)) continue;
+                int lineCount = sp.Commands.Count(c => c is PdfSubpath.Line);
+                if (lineCount < 3) continue;
+                var rect = sp.GetBoundingRectangle();
+                if (!rect.HasValue) continue;
+                var b = rect.Value;
+                if (b.Width >= 3.5 && b.Width <= 10.5 && b.Height >= 3.5 && b.Height <= 10.5 &&
+                    Math.Abs(b.Width - b.Height) <= 1.8)
+                {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    public static void InjectTinyVectorCheckboxSymbols(Page page, List<PdfPigStrikethroughService.WordBox> words)
+    {
+        var candidates = new List<(PdfRectangle Bounds, bool IsFilled)>();
+        var diagonalMarks = new List<(double Left, double Right, double Bottom, double Top)>();
+
+        foreach (var path in PdfPigStrikethroughService.GetPagePaths(page) ?? Array.Empty<UglyToad.PdfPig.Graphics.PdfPath>())
+        {
+            foreach (var sp in path)
+            {
+                foreach (var cmd in sp.Commands)
+                {
+                    if (cmd is PdfSubpath.Line ln)
+                    {
+                        double dx = Math.Abs(ln.To.X - ln.From.X);
+                        double dy = Math.Abs(ln.To.Y - ln.From.Y);
+                        if (dx >= 1.8 && dx <= 12.0 && dy >= 1.8 && dy <= 12.0)
+                        {
+                            diagonalMarks.Add((
+                                Math.Min(ln.From.X, ln.To.X),
+                                Math.Max(ln.From.X, ln.To.X),
+                                Math.Min(ln.From.Y, ln.To.Y),
+                                Math.Max(ln.From.Y, ln.To.Y)));
+                        }
+                    }
+                }
+
+                if (sp.Commands.Any(c => c is PdfSubpath.BezierCurve)) continue;
+                int lineCount = sp.Commands.Count(c => c is PdfSubpath.Line);
+                if (lineCount < 3) continue;
+
+                var rect = sp.GetBoundingRectangle();
+                if (!rect.HasValue) continue;
+                var b = rect.Value;
+                if (b.Width < 3.5 || b.Width > 10.5 || b.Height < 3.5 || b.Height > 10.5) continue;
+                if (Math.Abs(b.Width - b.Height) > 1.8) continue;
+
+                candidates.Add((b, path.IsFilled));
+            }
+        }
+
+        if (candidates.Count == 0) return;
+
+        foreach (var (b, isFilled) in candidates)
+        {
+            double cx = (b.Left + b.Right) / 2.0;
+            double cy = (b.Bottom + b.Top) / 2.0;
+
+            bool hasDiagonalInside = diagonalMarks.Any(d =>
+                d.Right >= b.Left - 0.5 && d.Left <= b.Right + 0.5 &&
+                d.Top >= b.Bottom - 0.5 && d.Bottom <= b.Top + 0.5);
+
+            // Check if an existing word is an 'X'/'x'/'✓' checkmark inside this box or already a checkbox/radio symbol
+            int existingIdx = words.FindIndex(w =>
+                Math.Abs((w.Left + w.Right) / 2.0 - cx) <= b.Width * 0.75 &&
+                Math.Abs((w.Bottom + w.Top) / 2.0 - cy) <= b.Height * 0.75);
+
+            if (existingIdx >= 0)
+            {
+                var wText = words[existingIdx].Text.Replace("~~", "").Trim();
+                if (wText is "☐" or "☒" or "☑" or "○" or "◎" or "●") continue;
+                if (wText is "X" or "x" or "✓" or "✔")
+                {
+                    words[existingIdx] = new PdfPigStrikethroughService.WordBox(b.Left, b.Right, b.Bottom, b.Top, b.Height, b.Width, "☒");
+                }
+                continue;
+            }
+
+            string symbol = (isFilled || hasDiagonalInside) ? "☒" : "☐";
+            words.Add(new PdfPigStrikethroughService.WordBox(b.Left, b.Right, b.Bottom, b.Top, b.Height, b.Width, symbol));
+        }
+    }
+
     private static List<RowAnchor> FindSequentialRowNumberAnchors(
         Page page,
         IReadOnlyList<Letter> letters,
@@ -486,7 +601,9 @@ public static class PdfDatasheetExtractor
         var simpleWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs);
 
         var candidates = simpleWords
-            .Where(w => w.Left >= page.Width * 0.04 && w.Right <= page.Width * 0.115 && w.Height >= 2.5 && w.Height <= 10.0)
+            .Where(w => w.Left >= page.Width * 0.04 && w.Right <= page.Width * 0.185 &&
+                        w.Bottom >= page.Height * 0.030 && w.Top <= page.Height * 0.92 &&
+                        w.Height >= 2.5 && w.Height <= 10.0)
             .Select(w => new { Word = w, Clean = w.Text.Replace("~~", "").Trim() })
             .Where(x => PureIntRegex.IsMatch(x.Clean))
             .Select(x => new RowAnchor((x.Word.Bottom + x.Word.Top) / 2.0, x.Word.Bottom, x.Word.Top, x.Word, int.Parse(x.Clean)))
@@ -496,10 +613,10 @@ public static class PdfDatasheetExtractor
 
         if (candidates.Count < 12) return new List<RowAnchor>();
 
-        // Keep longest column-aligned vertical strip around median CenterX
-        double medCx = candidates.OrderBy(a => (a.Word.Left + a.Word.Right) / 2.0).ElementAt(candidates.Count / 2).Word.Left;
+        // Keep longest column-aligned vertical strip around median Left/Right
+        double medLeft = candidates.OrderBy(a => a.Word.Left).ElementAt(candidates.Count / 2).Word.Left;
         var aligned = candidates
-            .Where(a => Math.Abs(a.Word.Left - medCx) <= 8.0)
+            .Where(a => Math.Abs(a.Word.Left - medLeft) <= 8.0)
             .ToList();
 
         // Filter out outliers (only retain monotonically non-decreasing sequences like 1, 2, 3...50, 50...63)
@@ -516,7 +633,7 @@ public static class PdfDatasheetExtractor
 
         if (seq.Count >= 12)
         {
-            numGutterRightX = Math.Max(seq.Max(a => a.Word.Right) + 2.5, page.Width * 0.088);
+            numGutterRightX = seq.Max(a => a.Word.Right) + 1.5;
         }
         return seq;
     }

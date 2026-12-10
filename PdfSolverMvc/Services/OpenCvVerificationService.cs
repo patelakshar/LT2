@@ -49,7 +49,8 @@ public class OpenCvVerificationService
         double pageHeightPt,
         double pageRotationDegrees = 0,
         string? auditOverlayOutputPath = null,
-        int dpi = 200)
+        int dpi = 200,
+        bool skipGridMorphology = false)
     {
         if (string.IsNullOrWhiteSpace(pdfFilePath) || !File.Exists(pdfFilePath) ||
             pageWidthPt <= 0 || pageHeightPt <= 0)
@@ -72,7 +73,12 @@ public class OpenCvVerificationService
 
             var bluePx = DetectHsvHorizontalStrikes(src, isBlue: true);
             var redPx = DetectHsvHorizontalStrikes(src, isBlue: false);
-            DetectMorphologicalGridPx(src, out var hGridPx, out var vGridPx);
+            var hGridPx = new List<Rect>();
+            var vGridPx = new List<Rect>();
+            if (!skipGridMorphology || !string.IsNullOrWhiteSpace(auditOverlayOutputPath))
+            {
+                DetectMorphologicalGridPx(src, out hGridPx, out vGridPx);
+            }
 
             // Pixel -> PDF point mapping matches directly when page rotation is 0°
             var coloredSegments = new List<PdfPigStrikethroughService.StrikeSegment>();

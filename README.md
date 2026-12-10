@@ -1,122 +1,148 @@
-# PdfSolverMvc (`LT2`) — Engineering PDF, Datasheet & Strikethrough Extractor
+# Smart PDF Document Extractor (`PdfSolverMvc`)
 
-A **.NET 11** web application for extracting tables, two-panel engineering datasheets, crossed-out revisions (`~~text~~`), scanned PDFs, and embedded logos/images into clean web grids, `.csv`, `.xlsx` Excel files (with real pictures embedded), and `.txt`.
+An automatic, self-learning **multi-engine PDF extraction web app** built with **.NET 11 (ASP.NET Core MVC + SQLite)** and powered in the background by **C#, Python, Rust, Java, and C++** tools.
 
----
-
-## 1. What It Does (In Simple Words)
-
-- **Reads Digital PDFs (`PdfPig`)**: Extracts tables, 2-panel API 610 datasheets, units (`360` | `mm`), radio symbols (`○` / `◎`), and vector strikethrough lines cleanly without losing columns.
-- **Reads Scanned PDFs Offline (`PaddleOCR`)**: Uses built-in offline **PaddleOCR** (with **OpenCvSharp4** internally for scan straightening, colored red/blue strike detection, and strike cleaning) with zero Python or cloud setup.
-- **Places Real Logos & Images**: Saves embedded `.png` logos/drawings directly into their exact matching cell in **Web Details** and **Excel (`.xlsx`)** exports — no `[IMG: ...]` placeholder clutter.
-- **Optional AI Fallback (`Gemini` or `Ollama`)**: Use Google **Gemini** in the cloud or run **Ollama (`qwen2.5vl:3b`)** locally via an on-demand **Run Ollama** toggle (Ollama stays **OFF** by default so your PC stays fast).
+Designed for **everyday non-technical users**: upload any PDF — datasheets, 200+ page engineering standards, tables, scanned documents, diagrams, or revision sheets with crossed-out text (`~~deleted~~`) — and download a complete, ready-to-use package (`.zip`, `.xlsx` Excel with real embedded images, clean `.md` Markdown, `.csv`, and extracted `.png` diagrams).
 
 ---
 
-## 2. Only the Essential Tools Used (Versions, Why, How, Where)
+## 1. Simple 3-Step Experience (What the User Sees)
 
-| Tool / Library | Version | Why It Is Used | How It Works | Where in Project |
-| :--- | :--- | :--- | :--- | :--- |
-| **.NET 11 SDK (ASP.NET Core MVC)** | `11.0` (`11.0.100`) | Runs the web app, controllers, background extraction, UI views, and built-in Excel/CSV exporters on Windows & Mac. | Serves Upload, Registry List, Details Grid, `.csv`/`.xlsx`/`.txt` exports on port `5050`. | `PdfSolverMvc/Program.cs`, `Controllers/PdfController.cs`, `Services/ExportService.cs`, `Views/` |
-| **EF Core + SQLite** | `11.0.0` (`SQLite 3.53.4`) | Stores uploaded PDF data, extracted tables, token stats, and custom correction rules locally in a single file. | Automatically creates and updates `pdfsolver.db` on startup. | `Data/AppDbContext.cs`, `Models/PdfDocumentRecord.cs`, `Services/CorrectionMemoryService.cs` |
-| **PdfPig (`UglyToad.PdfPig`)** | `0.1.16` | Main offline engine for digital PDFs, bordered grids, datasheets, and vector strikethrough detection. | Reads character boxes, drawn borders, strike segments, and embedded PNGs locally. | `Services/PdfExtractionService.cs`, `Services/PdfDatasheetExtractor.cs`, `Services/PdfPigGridExtractor.cs`, `Services/PdfPigStrikethroughService.cs` |
-| **Sdcb.PaddleOCR** *(uses `OpenCvSharp4 4.11.0` & `PDFtoImage 4.1.0` internally)* | `3.3.1` (`EnglishV5` + `SLANet`) | Main offline OCR + table engine for scanned/image-only pages with zero Python or cloud needed. | Renders scanned pages, straightens tilted images + detects red/blue strikes via internal OpenCV, and rebuilds table cells offline. | `Services/PaddleLocalService.cs`, `Services/OpenCvVerificationService.cs` |
-| **Ollama + `qwen2.5vl:3b`** *(Optional, OFF by default)* | `Ollama 0.34.4` (`qwen2.5vl:3b`) | Optional 100% local Vision/Language AI when you want offline AI on complex layouts. | Stays **OFF** until you flip **Run Ollama** ON in the UI or select Mode `4`. Talks to `http://localhost:11434`. | `Services/LocalLlmVlmService.cs`, `Views/Pdf/Upload.cshtml`, `Views/Shared/_Layout.cshtml` |
-| **Google Gemini Vision API** *(Optional)* | `gemini-3.8-flash` (fallback: `3.5-flash`, `3-flash-preview`) | Optional cloud AI for severely damaged scans or AI-only mode; supports multiple API keys + token tracking. | Sends rendered page images via HTTPS when Mode `2` needs help or Mode `3` is selected. | `Services/GeminiService.cs` |
-| **xUnit** | `2.9.2` | Verifies datasheet alignment, strikethrough rules, PaddleOCR, Ollama, CSV, and Excel image placement automatically. | Runs all **61** automated tests with `dotnet test`. | `PdfSolverMvc.Tests/PdfExtractionTests.cs` |
+There are no complicated settings, technical buttons, or mode dropdowns on the screen. Everything runs automatically behind the scenes:
 
----
-
-## 3. How the 4 Extraction Modes & PaddleOCR Work
-
-| Mode | Name in UI | How It Runs |
-| :--- | :--- | :--- |
-| **`2` (Default)** | **Smart Hybrid Auto (Local Fast + Gemini Token Saver)** | Uses local **`PdfPig` + `PaddleOCR`** first; only calls **Gemini** (or **Ollama** if toggled ON) when quality checks spot a complex/broken page. |
-| **`3`** | **Gemini AI Only (Every Page)** | Uses **Google Gemini** on every page. |
-| **`1`** | **Local Only (`PdfPig + PaddleOCR`)** | 100% offline using only **`PdfPig`** (digital pages) and **`PaddleOCR`** (scanned pages) — zero cloud, zero Ollama. |
-| **`4`** | **Run Ollama Local AI (`qwen2.5vl:3b` Every Page)** | 100% offline AI reading every page through Ollama (requires toggling **Run Ollama** ON in UI and having `qwen2.5vl:3b` pulled). |
-
-### How PaddleOCR Runs Automatically
-- On **scanned or image-only PDFs** (fewer than 15 selectable characters) or garbled pages in **Mode 1** or **Mode 2**, `PdfExtractionService` automatically calls `PaddleLocalService`.
-- Before OCR runs, internal `OpenCvSharp4` straightens skewed scans and removes horizontal strike bars so digits remain accurate while still marking struck values as `~~text~~`.
-- Documents processed with PaddleOCR can be filtered on **2. List Information** using **`Local PaddleOCR`**.
-
----
-
-## 4. Complete Setup From Starting (Windows 11 & macOS)
-
-### Step 1: Install Base Tools
-1. **Git**: [https://git-scm.com/downloads](https://git-scm.com/downloads)
-2. **.NET 11 SDK** (`11.0.100`+): [https://dotnet.microsoft.com/download](https://dotnet.microsoft.com/download)
-
-Verify in terminal/PowerShell:
-```bash
-dotnet --version
+```mermaid
+flowchart LR
+    U["1. Upload\nDrop any PDF or batch of PDFs"] --> B["2. Automatic Background Engine\nReads text, tables, cross-outs, images &\nchecks every page automatically"]
+    B --> D["3. My Documents & Download\nPreview clean pages, Markdown, Images\nand Download Everything (.zip)"]
 ```
 
-### Step 2: Clone the Repository
-```bash
-git clone https://github.com/patelakshar/LT2.git
-cd LT2
+- **Upload**: Drag and drop one or multiple PDFs and click **Upload & Extract**.
+- **My Documents**: View your documents in plain status (**Ready** or **Please Check**) and open or download files anytime.
+- **Document Viewer**: Switch between **Document View**, **Markdown (.md)**, **Crossed-Out Items**, **Images**, and the **Original PDF** side-by-side.
+
+---
+
+## 2. How the Project Works Behind the Scenes (Full Flowchart)
+
+Whenever a PDF is uploaded, the system always prioritizes **fast, free, offline local tools first** and calls **Cloud Gemini AI** strictly as a last-resort backup (capped at a few stubborn pages with compact text) only when local engines cannot recover readable text:
+
+```mermaid
+flowchart TD
+    Start(["PDF Uploaded / Re-processed"]) --> Split["Read Each Page Layout & Coordinates\n(PdfPig + CropBox Calibration)"]
+    Split --> HasVec{"Does page have\nselectable digital text?"}
+
+    HasVec -- "Yes (Digital PDF)" --> Layer1["Deterministic Extraction\n- Bordered & Borderless Tables\n- 2-Panel Datasheets (API 610 / PSM)\n- Vector Strikethrough Detection (~~text~~)\n- OpenCV Image, Diagram & CAD Detection"]
+    HasVec -- "No (Scanned / Image Page)" --> LayerOCR
+
+    Layer1 --> CrossCheck["Independent Background Audit\n- Rust Sidecar (pdf_oxide + pdf-inspector)\n- C++ Poppler (pdftotext)\n- Python (PyMuPDF + pdfplumber)\n- Java (Apache PDFBox + Tabula)"]
+    CrossCheck --> ScoreVote{"Does another engine produce a\ncleaner table / higher accuracy?"}
+    ScoreVote -- "Yes" --> UpgradeGrid["Upgrade Page Grid Automatically\n(Preserve ~~strikes~~ & image links)"]
+    ScoreVote -- "No" --> QualityGate
+    UpgradeGrid --> QualityGate
+
+    LayerOCR["Local Offline OCR Stack\n- C# Sdcb.PaddleOCR + OpenCvSharp4\n- Python RapidOCR + Img2Table\n- Optional: OnnxTR, Surya OCR, Chandra OCR"] --> QualityGate
+
+    QualityGate{"Still missing text or\n< 90% word accuracy?"}
+    QualityGate -- "No (Clean! Zero AI Tokens Used)" --> MemoryPass
+    QualityGate -- "Yes (Minimal-Token Budget)" --> GeminiRescue["Google Gemini Vision Rescue\n(Strict max 6 worst pages + compact prompt)\nFails over automatically across keys & models"]
+    GeminiRescue --> MemoryPass
+
+    MemoryPass["Self-Learning Correction Memory\n- Applies verified scoped rules\n- Auto-promotes safe patterns\n- Optional bounded self-heal (max 1-2 pages)"] --> Deliverables
+
+    Deliverables["Ready Deliverable Outputs\n- Deliverable Bundle (.zip)\n- Formatted Excel (.xlsx with embedded PNGs)\n- Clean Markdown (.md + images folder)\n- Position-Exact CSV (.csv)"]
 ```
 
-### Step 3: Install & Set Up Ollama + `qwen2.5vl:3b` (Optional — For Mode 4 / Local AI Toggle)
-1. **Install Ollama**:
-   - **Windows 11**: Download from [https://ollama.com/download/windows](https://ollama.com/download/windows) **or** run:
-     ```powershell
-     winget install Ollama.Ollama
-     ```
-   - **macOS**: Download from [https://ollama.com/download/mac](https://ollama.com/download/mac) **or** run:
-     ```bash
-     brew install --cask ollama
-     ```
-2. **Start Ollama** (open the Ollama app, or run in terminal):
-   ```bash
-   ollama serve
-   ```
-3. **Pull the Vision Model (`~3.2 GB`, once per PC)** and verify:
-   ```bash
-   ollama pull qwen2.5vl:3b
-   ollama list
-   ```
-4. **Use Inside the Web App**: Ollama stays **OFF** when you start the app. To run it, switch **Run Ollama (`qwen2.5vl:3b`)** **ON** on the Upload page or inside the top **AI & Ollama** button.
+---
 
-### Step 4: Configure Gemini API Keys (Optional — For Cloud Modes 2 / 3)
-Create **`PdfSolverMvc/appsettings.Development.json`** *(gitignored so keys are never pushed)*:
+## 3. What Engines & Technologies We Built and Integrated
+
+Every language and open-source tool has a specific strength. They work together automatically on each page:
+
+| Layer | Technology / Library | Why It Is Included | Code Location |
+| :--- | :--- | :--- | :--- |
+| **Web App & Storage** | **.NET 11** (`ASP.NET Core MVC`, `EF Core`, `SQLite`) | Clean UI (**Upload** + **My Documents**), progress polling, background job control, local `pdfsolver.db` | `PdfSolverMvc/Controllers/`, `Models/`, `Views/`, `Data/` |
+| **Core Digital PDF** | **PdfPig (`0.1.16`) + Custom Extractors** | Extracts clean text coordinates, 2-panel API 610 datasheets, PMS column grids, and hairline `~~strikethrough~~` vectors | `Services/PdfExtractionService.cs`, `PdfDatasheetExtractor.cs`, `PdfPigGridExtractor.cs`, `PdfPigStrikethroughService.cs` |
+| **Computer Vision & Figures** | **OpenCvSharp4 (`4.13.0.45`) + PDFtoImage (`4.1.0`)** | Detects colored strikethrough revisions via HSV color space, boxes vector CAD/diagram regions (`Figure 1`), and skips duplicate OCR inside extracted images | `Services/OpenCvVerificationService.cs` |
+| **Python Tables & GitHub OCR** | **PyMuPDF**, **pdfplumber**, **RapidOCR**, **Img2Table**, **OnnxTR**, **Surya OCR**, **Chandra OCR** | Reads explicit ruled lattice tables merged cleanly with prose (`PyMuPDF + pdfplumber`); rescues scanned pages locally using offline PP-OCRv3 (`RapidOCR`) + image table detection (`Img2Table`) + optional VLM backends (`OnnxTR`, Datalab `Surya`, `Chandra`) | `PdfSolverMvc/PythonWorker/python_worker.py`, `Services/PythonWorkerService.cs` |
+| **Rust High-Speed Sidecar** | **Rust** (`pdf_oxide 0.3.78`, `pdf-inspector 1.27.2`) | Audits every page across 200–500+ page documents in milliseconds, catches broken font encodings (CMaps), and extracts alternative table layouts | `PdfSolverMvc/RustWorker/`, `Services/RustWorkerService.cs` |
+| **Java Table Specialists** | **Apache PDFBox (`3.0.4`) + Tabula (`1.0.5`)** | Runs JVM lattice ruling-line & Nurminen stream table extraction independently in batches | `PdfSolverMvc/JavaWorker/`, `Services/JavaPdfBoxService.cs`, `Services/TabulaJavaService.cs` |
+| **C++ Utilities** | **Poppler (`pdftotext`)** & **Tesseract OCR** | Independent C++ layout/word extractor (`-bbox-layout`) and cross-voting OCR when installed on the machine | `Services/PopplerService.cs`, `Services/TesseractService.cs` |
+| **Offline C# Neural OCR** | **Sdcb.PaddleOCR (`3.3.1`)** | Built-in CPU/ARM64 offline OCR & table recognition for scanned PDFs with zero Python required | `Services/PaddleLocalService.cs` |
+| **Minimal-Token Cloud Rescue** | **Google Gemini Vision API** *(optional)* | Acts purely as an accuracy-gated backup after local tools fail, using multi-key/multi-model failover and strict token caps | `Services/GeminiService.cs`, `Services/AiRuleLearnerService.cs`, `Services/SmartMemoryService.cs` |
+| **Deliverable Exporters** | **Custom OpenXML / Markdown / Zip Builder** | Builds `.md` documents with readable tables & headings, `.xlsx` spreadsheets with PNG images sized in EMUs and struck-cell formatting, `.csv`, and full `.zip` deliverables | `Services/CsvExportService.cs`, `Services/ExportService.cs` |
+
+---
+
+## 4. Repository Folder Structure
+
+```text
+LT/
+├── README.md                          # Project overview, flowcharts, and setup guide
+├── PdfSolverMvc.sln                   # .NET solution file
+├── .gitignore                         # Ignores secrets, DBs, builds, .venv, JARs & sample PDFs
+├── PdfSolverMvc/                      # Main ASP.NET Core MVC web application
+│   ├── Controllers/PdfController.cs   # Upload, Progress, Documents, Preview & Download routes
+│   ├── Services/                      # Extraction orchestrators, exporters, OCR & AI rescue
+│   ├── Views/
+│   │   ├── Shared/_Layout.cshtml      # Minimal 2-link navbar (Upload + My Documents)
+│   │   └── Pdf/
+│   │       ├── Upload.cshtml          # Single dropzone upload page
+│   │       ├── Index.cshtml           # My Documents dashboard
+│   │       └── Details.cshtml         # Document View, Markdown, Crossed-Out, Images & PDF viewer
+│   ├── PythonWorker/
+│   │   ├── python_worker.py           # PyMuPDF, pdfplumber, RapidOCR, Img2Table, OnnxTR, Surya, Chandra
+│   │   └── requirements.txt           # Python dependencies
+│   ├── RustWorker/                    # Cargo crate wrapping pdf_oxide + pdf-inspector
+│   └── JavaWorker/                    # PdfBoxWorker.java + Tabula/TabulaWorker.java
+└── PdfSolverMvc.Tests/
+    └── PdfExtractionTests.cs          # Automated xUnit suite (111+ tests)
+```
+
+---
+
+## 5. Setup & Running Locally
+
+### Prerequisites
+- **.NET 11 SDK** (`net11.0`)
+- **Python 3.10+** *(recommended for PyMuPDF, pdfplumber, RapidOCR & Img2Table)*
+- Optional local accelerators (auto-detected if available on `PATH` or built in their folders):
+  - **Poppler (`pdftotext`)**: `brew install poppler` (macOS) / Poppler on `PATH` (Windows)
+  - **Rust (`cargo`)**: `cd PdfSolverMvc/RustWorker && cargo build --release`
+  - **Java JDK (`javac` + `java`)**: place `pdfbox-app-3.0.4.jar` in `PdfSolverMvc/JavaWorker/` and compile `PdfBoxWorker.java` & `Tabula/TabulaWorker.java`
+
+### 1. Set Up Python Worker (One Time)
+```bash
+cd PdfSolverMvc/PythonWorker
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+```
+> **Note on Surya OCR & Chandra OCR**: `RapidOCR` and `Img2Table` work **100% offline out-of-the-box** using lightweight bundled ONNX weights (~26 MB). `Surya OCR` and `Chandra OCR` remain in quiet standby until a local server (`llama-server` / `mlx_vlm.server` / `vLLM`) or endpoint (`SURYA_INFERENCE_URL` / `CHANDRA_VLLM_API_BASE`) is configured, so they never slow down or overload 8 GB laptops.
+
+### 2. Optional: Configure Google Gemini API (For Stubborn Scans Only)
+By default, `PdfSolverMvc/appsettings.json` has `"Enabled": false` so everything runs offline with zero keys.
+To enable optional minimal-token cloud rescue on unreadable scans, create `PdfSolverMvc/appsettings.Development.json` (gitignored automatically):
 
 ```json
 {
   "Gemini": {
     "Enabled": true,
-    "ApiKeys": [
-      "YOUR_FIRST_GEMINI_API_KEY",
-      "YOUR_SECOND_GEMINI_API_KEY"
-    ],
+    "ApiKeys": [ "YOUR_GEMINI_API_KEY" ],
     "Model": "gemini-3.8-flash",
-    "FallbackModel": "gemini-3.5-flash",
-    "FallbackModels": [
-      "gemini-3.5-flash",
-      "gemini-3-flash-preview"
-    ]
-  },
-  "Ollama": {
-    "Enabled": false,
-    "BaseUrl": "http://localhost:11434",
-    "VisionModel": "qwen2.5vl:3b",
-    "TextModel": "qwen2.5vl:3b"
+    "FallbackModels": [ "gemini-3.5-flash", "gemini-3-flash-preview" ],
+    "RenderDpi": 250,
+    "MaxOutputTokens": 16384
   }
 }
 ```
 
-### Step 5: Run the App & Tests
+### 3. Run the Web App & Tests
 ```bash
-# Run the web app
+# Run automated test suite from LT/ root
+dotnet test PdfSolverMvc.sln
+
+# Start the web app on http://localhost:5050
 cd PdfSolverMvc
 dotnet run --urls http://localhost:5050
 ```
-Open **`http://localhost:5050`** in your browser (`GET /health` returns `{ "status": "ok" }`).
-
-To run all automated tests from the root folder (`LT2/`):
-```bash
-dotnet test PdfSolverMvc.sln
-```
+Open **`http://localhost:5050`** in your browser — you will see only **Upload** and **My Documents**.

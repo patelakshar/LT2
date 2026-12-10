@@ -1,205 +1,96 @@
-@inject Microsoft.Extensions.Configuration.IConfiguration Configuration
-@inject PdfSolverMvc.Services.IGeminiService GeminiService
-@inject PdfSolverMvc.Services.LocalLlmVlmService LocalOllamaService
 @model PdfUploadViewModel
 @{
-    ViewData["Title"] = "1. PDF Upload";
-    var localOllamaModel = LocalOllamaService.ActiveVisionModel;
-    var geminiModelChain = string.Join(" → ", GeminiService.ModelChain);
-    bool geminiReady = GeminiService.IsConfigured;
-    bool ollamaActive = LocalOllamaService.IsEnabled;
+    ViewData["Title"] = "Upload PDF";
 }
 
 <div class="row justify-content-center">
-    <div class="col-lg-9">
+    <div class="col-lg-8">
         <div class="card border-0 overflow-hidden mb-4" style="background: linear-gradient(120deg, #0a192f 0%, #00549a 100%); color: #fff;">
-            <div class="card-body p-4 d-flex flex-wrap justify-content-between align-items-center gap-3">
-                <div>
-                    <span class="badge bg-warning text-dark fw-semibold mb-2">PDF EXTRACTION WORKSPACE</span>
-                    <h1 class="h3 fw-bold mb-1">Upload Technical PDFs</h1>
-                    <p class="mb-0 text-white-50 small">
-                        Extracts tables, datasheets, crossed-out revisions, embedded images, and scanned pages.
-                    </p>
-                </div>
-                <div class="d-flex flex-wrap gap-2">
-                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
-                        <i class="bi bi-table me-1 text-warning"></i>Grid &amp; Excel
-                    </span>
-                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
-                        <i class="bi bi-images me-1 text-warning"></i>Logos &amp; Images
-                    </span>
-                    <span class="badge bg-white bg-opacity-10 border border-white border-opacity-25 px-3 py-2">
-                        <i class="bi bi-robot me-1 text-warning"></i>Active Model: <strong id="activeModelBadge">@Model.ActiveGeminiModel</strong>
-                    </span>
-                </div>
+            <div class="card-body p-4">
+                <h1 class="h3 fw-bold mb-2">Upload Your PDF</h1>
+                <p class="mb-0 text-white-50">
+                    Choose one or more PDF files. Everything is read, cleaned, and organized into ready-to-download Excel, Word-friendly Markdown, and Image files automatically.
+                </p>
             </div>
         </div>
 
-        <div class="card p-4">
-            <style>
-                .extraction-mode-toolbar {
-                    background: #f8fafc;
-                    border: 1px solid #e2e8f0;
-                    border-radius: 10px;
-                    padding: 8px 14px;
-                    margin-bottom: 16px;
-                }
-
-                .mode-select-compact {
-                    height: 36px;
-                    max-width: 340px;
-                    font-size: 13.5px;
-                    font-weight: 500;
-                    color: #1e293b;
-                    background-color: #ffffff;
-                    border: 1px solid #d0d7de;
-                    border-radius: 8px;
-                    padding: 0 32px 0 12px;
-                    transition: border-color 0.15s ease-in-out, box-shadow 0.15s ease-in-out, background-color 0.15s ease-in-out;
-                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-                    cursor: pointer;
-                }
-
-                .mode-select-compact:hover {
-                    border-color: #00549a;
-                    background-color: #fdfdfe;
-                }
-
-                .mode-select-compact:focus {
-                    border-color: #0d6efd;
-                    box-shadow: 0 0 0 3px rgba(13, 110, 253, 0.18);
-                    outline: none;
-                }
-
-                .ai-model-pill {
-                    background: #ffffff;
-                    border: 1px solid #e2e8f0;
-                    border-radius: 999px;
-                    padding: 4px 12px;
-                    font-size: 12px;
-                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
-                }
-
-                .status-pulse-dot {
-                    width: 7px;
-                    height: 7px;
-                    background-color: #10b981;
-                    border-radius: 50%;
-                    display: inline-block;
-                    box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.2);
-                }
-
-                @@media (max-width: 768px) {
-                    .extraction-mode-toolbar {
-                        flex-direction: column;
-                        align-items: stretch !important;
-                        gap: 10px !important;
-                    }
-                    .mode-select-compact {
-                        max-width: 100% !important;
-                        width: 100% !important;
-                    }
-                    .ai-model-pill {
-                        justify-content: flex-start;
-                        align-self: flex-start;
-                    }
-                }
-            </style>
-
+        <div class="card p-4 shadow-sm border-0">
             <form asp-action="Upload" method="post" enctype="multipart/form-data" id="uploadForm">
                 @Html.AntiForgeryToken()
+                <input type="hidden" name="ExtractionMode" value="@PdfSolverMvc.Models.ExtractionMode.TokenSaver" />
                 <input type="hidden" name="jobId" id="jobIdInput" />
+
                 @if (!ViewData.ModelState.IsValid && ViewData.ModelState.TryGetValue(string.Empty, out var modelErrors) && modelErrors.Errors.Count > 0)
                 {
                     <div class="alert alert-danger d-flex align-items-start gap-2 mb-3" role="alert">
                         <i class="bi bi-exclamation-octagon-fill fs-5 mt-1"></i>
                         <div>
-                            <div class="fw-bold">Extraction Error</div>
+                            <div class="fw-bold">Could Not Process File</div>
                             <div asp-validation-summary="ModelOnly" class="mb-0 small"></div>
                         </div>
                     </div>
                 }
 
-                <!-- Compact Single-Row Extraction Mode & AI Engine Toolbar -->
-                <div class="extraction-mode-toolbar d-flex justify-content-between align-items-center flex-wrap gap-2">
-                    <div class="d-flex align-items-center gap-2 flex-wrap">
-                        <label asp-for="ExtractionMode" class="form-label mb-0 fw-semibold text-nowrap d-flex align-items-center gap-1" style="font-size: 13.5px; color: #1e293b;">
-                            <i class="bi bi-sliders2 text-primary" style="font-size: 14px;"></i>
-                            Extraction Mode:
-                        </label>
-                        <select asp-for="ExtractionMode" class="form-select mode-select-compact" id="modeSelect" aria-label="Extraction Mode">
-                            <option value="2">1) Smart Hybrid Auto (Local Fast + Gemini Token Saver)</option>
-                            <option value="3">2) Gemini AI Only (Every Page)</option>
-                            <option value="1">3) Local Only (PdfPig + PaddleOCR)</option>
-                            <option value="4">4) Run Ollama Local AI (@localOllamaModel Every Page)</option>
-                        </select>
-
-                        <div class="form-check form-switch mb-0 ms-1 px-3 py-1 bg-white border rounded-pill d-inline-flex align-items-center gap-2" title="Ollama stays OFF by default until you explicitly toggle it ON here">
-                            <input asp-for="UseOllama" class="form-check-input ms-0" type="checkbox" id="useOllamaSwitch" style="cursor: pointer;" />
-                            <label class="form-check-label small fw-semibold text-dark text-nowrap" for="useOllamaSwitch" style="cursor: pointer; font-size: 12.5px;">
-                                Run Ollama (@localOllamaModel)
-                            </label>
-                            <span class="badge @(ollamaActive ? "bg-success" : "bg-secondary")" id="uploadOllamaStateBadge" style="font-size: 10px;">
-                                @(ollamaActive ? "ON" : "OFF")
-                            </span>
-                        </div>
-                    </div>
-
-                    <div class="ai-model-pill d-inline-flex align-items-center gap-2 text-nowrap" id="enginePill" title="Active Extraction Engines">
-                        <span class="status-pulse-dot" aria-hidden="true"></span>
-                        <span class="text-secondary fw-semibold" style="font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.3px;">Engine:</span>
-                        <strong class="text-dark font-monospace" id="engineMainLabel" style="font-size: 12px; color: #0f172a;">@Model.ActiveGeminiModel</strong>
-                        <span class="text-muted border-start ps-2" id="engineSubLabel" style="font-size: 11px; color: #64748b;">
-                            @(geminiReady ? "(Gemini Hybrid Ready)" : "(Local Multi-Tool)")
-                        </span>
-                    </div>
-                </div>
-
                 <label for="fileInput" class="lt-dropzone d-block text-center p-5 mb-3" id="dropZone">
-                    <div class="mb-2">
-                        <span class="d-inline-flex align-items-center justify-content-center rounded-circle bg-primary bg-opacity-10 text-primary" style="width: 64px; height: 64px;">
+                    <div class="mb-3">
+                        <span class="d-inline-flex align-items-center justify-content-center rounded-circle bg-primary bg-opacity-10 text-primary" style="width: 68px; height: 68px;">
                             <i class="bi bi-cloud-arrow-up-fill fs-2"></i>
                         </span>
                     </div>
                     <h3 class="h5 fw-bold mb-1">Drag &amp; drop PDF files here, or click to browse</h3>
-                    <p class="text-muted small mb-2">Supports single or batch uploads up to 100 MB total</p>
-                    <span class="btn btn-sm btn-outline-primary px-3">Select PDF Files</span>
+                    <p class="text-muted small mb-3">Supports digital reports, datasheets, tables, drawings, and scanned pages</p>
+                    <span class="btn btn-outline-primary px-4 fw-semibold">Choose PDF Files</span>
                     <input asp-for="Files" id="fileInput" type="file" accept=".pdf,application/pdf" multiple class="d-none" />
                 </label>
 
                 <span asp-validation-for="Files" class="text-danger small d-block mb-3"></span>
 
                 <div id="selectedFilesList" class="mb-3 d-none">
-                    <div class="small fw-semibold text-muted mb-2">Selected Files:</div>
+                    <div class="small fw-semibold text-muted mb-2">Ready to upload:</div>
                     <ul class="list-group list-group-flush border rounded" id="fileItems"></ul>
                 </div>
 
-                <!-- Live Loading Panel -->
+                <!-- Calm, non-technical live progress box -->
                 <div id="progressPanel" class="card border-primary p-4 mb-3 d-none bg-light">
                     <div class="d-flex justify-content-between align-items-center mb-2">
                         <h5 class="mb-0 fw-bold text-primary">
                             <span class="spinner-border spinner-border-sm me-2" role="status"></span>
-                            Extracting PDF Content...
+                            Processing Your Document...
                         </h5>
                         <span class="badge bg-dark" id="elapsedTimer">00:00</span>
                     </div>
                     <div class="mb-2 small text-muted">
-                        <div><strong>Files:</strong> <span id="progressFilesLabel">None</span></div>
-                        <div><strong>Mode:</strong> <span id="progressModeLabel">Token Saver</span></div>
-                        <div><strong>Status:</strong> <span id="progressPageLabel" class="fw-semibold text-dark">Preparing extraction...</span></div>
+                        <div><strong>File:</strong> <span id="progressFilesLabel" class="text-dark">Preparing...</span></div>
+                        <div class="mt-1">
+                            <strong>Step:</strong>
+                            <span id="progressStepLabel" class="fw-semibold text-primary">Reading pages and layout...</span>
+                        </div>
+                        <div class="mt-1"><span id="progressPageLabel">Starting...</span></div>
                     </div>
-                    <div class="progress" style="height: 18px;">
+                    <div class="progress" style="height: 16px;">
                         <div id="progressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-primary" role="progressbar" style="width: 10%;">10%</div>
                     </div>
                 </div>
 
                 <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 pt-2">
                     <a asp-action="Index" class="btn btn-outline-secondary">
-                        <i class="bi bi-collection me-1"></i>View Document List
+                        <i class="bi bi-folder2-open me-1"></i>My Documents
                     </a>
                     <button type="submit" class="btn btn-primary btn-lg px-4 fw-semibold" id="submitBtn">
-                        <i class="bi bi-cpu me-2"></i>Upload &amp; Extract PDF
+                        <i class="bi bi-check2-circle me-2"></i>Upload &amp; Extract
                     </button>
+                </div>
+
+                <div class="row g-3 mt-3 pt-3 border-top text-muted small text-center">
+                    <div class="col-md-4">
+                        <i class="bi bi-table text-primary me-1"></i>Keeps tables &amp; columns clean
+                    </div>
+                    <div class="col-md-4">
+                        <i class="bi bi-images text-primary me-1"></i>Saves diagrams &amp; photos
+                    </div>
+                    <div class="col-md-4">
+                        <i class="bi bi-magic text-primary me-1"></i>Fixes formatting automatically
+                    </div>
                 </div>
             </form>
         </div>
@@ -212,65 +103,15 @@
         const dropZone = document.getElementById('dropZone');
         const listWrapper = document.getElementById('selectedFilesList');
         const fileItems = document.getElementById('fileItems');
-        const modeSelect = document.getElementById('modeSelect');
-        const engineMainLabel = document.getElementById('engineMainLabel');
-        const engineSubLabel = document.getElementById('engineSubLabel');
-        const useOllamaSwitch = document.getElementById('useOllamaSwitch');
-        const uploadOllamaBadge = document.getElementById('uploadOllamaStateBadge');
-        const localModelName = '@localOllamaModel';
-        const geminiChain = '@geminiModelChain';
-        const geminiConfigured = @(geminiReady ? "true" : "false");
 
-        function syncToolIndicator() {
-            if (!modeSelect || !engineMainLabel || !engineSubLabel) return;
-            const val = modeSelect.value;
-            const ollamaOn = useOllamaSwitch ? useOllamaSwitch.checked : false;
-            if (val === '1') {
-                engineMainLabel.textContent = 'PdfPig + PaddleOCR';
-                engineSubLabel.textContent = '(100% Local Offline)';
-            } else if (val === '3') {
-                engineMainLabel.textContent = geminiConfigured ? geminiChain.split(' → ')[0] : 'Gemini Not Configured';
-                engineSubLabel.textContent = `(Cloud AI: ${geminiChain})`;
-            } else if (val === '4') {
-                engineMainLabel.textContent = `Ollama (${localModelName})`;
-                engineSubLabel.textContent = '(On-Demand Local VLM+LLM Every Page)';
-            } else {
-                engineMainLabel.textContent = geminiConfigured
-                    ? `PdfPig + PaddleOCR + ${geminiChain.split(' → ')[0]}`
-                    : (ollamaOn ? `PdfPig + PaddleOCR + Ollama (${localModelName})` : 'PdfPig + PaddleOCR');
-                engineSubLabel.textContent = geminiConfigured
-                    ? '(Token Saver + Optional Ollama)'
-                    : (ollamaOn ? '(Ollama Opted-In)' : '(Ollama Dormant)');
-            }
-        }
-
-        if (useOllamaSwitch) {
-            useOllamaSwitch.addEventListener('change', async () => {
-                const enable = useOllamaSwitch.checked;
-                if (enable && typeof toggleOllamaFromUi === 'function') {
-                    await toggleOllamaFromUi(true);
-                } else if (!enable && typeof toggleOllamaFromUi === 'function') {
-                    await toggleOllamaFromUi(false);
-                }
-                if (uploadOllamaBadge) {
-                    uploadOllamaBadge.className = 'badge ' + (useOllamaSwitch.checked ? 'bg-success' : 'bg-secondary');
-                    uploadOllamaBadge.textContent = useOllamaSwitch.checked ? 'ON' : 'OFF';
-                }
-                syncToolIndicator();
-            });
-        }
-
-        if (modeSelect) {
-            modeSelect.addEventListener('change', async () => {
-                if (modeSelect.value === '4' && useOllamaSwitch && !useOllamaSwitch.checked) {
-                    useOllamaSwitch.checked = true;
-                    if (typeof toggleOllamaFromUi === 'function') {
-                        await toggleOllamaFromUi(true);
-                    }
-                }
-                syncToolIndicator();
-            });
-            syncToolIndicator();
+        function toFriendlyStep(rawStep) {
+            const s = (rawStep || '').toLowerCase();
+            if (!s) return 'Reading pages and layout...';
+            if (s.includes('image') || s.includes('figure')) return 'Saving diagrams and pictures...';
+            if (s.includes('ocr') || s.includes('scan') || s.includes('paddle') || s.includes('rapid')) return 'Reading scanned pages...';
+            if (s.includes('consensus') || s.includes('audit') || s.includes('rule') || s.includes('learn') || s.includes('verify')) return 'Checking tables and formatting...';
+            if (s.includes('heal') || s.includes('gemini') || s.includes('checking page')) return 'Double-checking hard pages...';
+            return 'Reading pages and tables...';
         }
 
         function renderFiles(files) {
@@ -282,9 +123,10 @@
             listWrapper.classList.remove('d-none');
             Array.from(files).forEach(f => {
                 const kb = (f.size / 1024).toFixed(1);
+                const sizeLabel = kb >= 1024 ? `${(kb / 1024).toFixed(1)} MB` : `${kb} KB`;
                 const li = document.createElement('li');
                 li.className = 'list-group-item d-flex justify-content-between align-items-center small';
-                li.innerHTML = `<span><i class="bi bi-file-earmark-pdf-fill text-danger me-2"></i><strong>${f.name}</strong></span><span class="badge bg-light text-dark border">${kb} KB</span>`;
+                li.innerHTML = `<span><i class="bi bi-file-earmark-pdf-fill text-danger me-2"></i><strong>${f.name}</strong></span><span class="badge bg-light text-dark border">${sizeLabel}</span>`;
                 fileItems.appendChild(li);
             });
         }
@@ -314,47 +156,44 @@
 
         let pollInterval = null;
         let timerInterval = null;
-        let startTime = null;
 
-        document.getElementById('uploadForm').addEventListener('submit', function (e) {
+        document.getElementById('uploadForm').addEventListener('submit', function () {
             if (!fileInput.files || fileInput.files.length === 0) {
-                return; // let HTML5 validation handle empty files
+                return;
             }
 
-            // Generate jobId
             const jobId = 'job_' + Math.random().toString(36).substring(2, 12) + Date.now().toString(36);
             document.getElementById('jobIdInput').value = jobId;
 
             const btn = document.getElementById('submitBtn');
             btn.disabled = true;
-            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Extracting Content...';
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Working...';
 
-            const progressPanel = document.getElementById('progressPanel');
-            progressPanel.classList.remove('d-none');
+            document.getElementById('progressPanel').classList.remove('d-none');
+            document.getElementById('progressFilesLabel').innerText = Array.from(fileInput.files).map(f => f.name).join(', ');
 
-            const fileNames = Array.from(fileInput.files).map(f => f.name).join(', ');
-            document.getElementById('progressFilesLabel').innerText = fileNames;
-            document.getElementById('progressModeLabel').innerText = modeSelect.options[modeSelect.selectedIndex].text;
-
-            startTime = Date.now();
+            const startTime = Date.now();
             timerInterval = setInterval(() => {
-                const elapsedSec = Math.floor((Date.now() - startTime) / 1000);
-                const mins = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
-                const secs = String(elapsedSec % 60).padStart(2, '0');
-                document.getElementById('elapsedTimer').innerText = `${mins}:${secs}`;
+                const sec = Math.floor((Date.now() - startTime) / 1000);
+                const mins = String(Math.floor(sec / 60)).padStart(2, '0');
+                const rem = String(sec % 60).padStart(2, '0');
+                document.getElementById('elapsedTimer').innerText = `${mins}:${rem}`;
             }, 1000);
 
-            // Poll every ~450ms
             pollInterval = setInterval(() => {
                 fetch(`/Pdf/Progress?jobId=${jobId}`)
                     .then(res => res.json())
                     .then(data => {
                         if (!data || !data.found) return;
 
+                        if (data.currentTool) {
+                            document.getElementById('progressStepLabel').innerText = toFriendlyStep(data.currentTool);
+                        }
+
                         if (data.totalPages > 0) {
                             const cur = data.currentPage;
                             const tot = data.totalPages;
-                            document.getElementById('progressPageLabel').innerText = `Processing Page ${cur} / ${tot}`;
+                            document.getElementById('progressPageLabel').innerText = `Page ${cur} of ${tot}`;
                             const pct = Math.max(10, Math.min(100, Math.round((cur / tot) * 100)));
                             const bar = document.getElementById('progressBar');
                             bar.style.width = pct + '%';
@@ -370,11 +209,13 @@
                                 bar.classList.add('bg-danger');
                                 bar.style.width = '100%';
                                 bar.innerText = 'Error';
+                                document.getElementById('progressStepLabel').innerText = 'Something went wrong';
                                 document.getElementById('progressPageLabel').innerText = data.errorMessage;
                             } else {
                                 bar.style.width = '100%';
                                 bar.innerText = '100%';
-                                document.getElementById('progressPageLabel').innerText = 'Extraction complete! Loading results...';
+                                document.getElementById('progressStepLabel').innerText = 'All done!';
+                                document.getElementById('progressPageLabel').innerText = 'Opening your document...';
                             }
                         }
                     })

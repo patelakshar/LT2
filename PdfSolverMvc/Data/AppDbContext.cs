@@ -11,4 +11,6 @@ public class AppDbContext : DbContext
 
     public DbSet<PdfDocumentRecord> PdfDocuments => Set<PdfDocumentRecord>();
     public DbSet<CorrectionRule> CorrectionRules => Set<CorrectionRule>();
+    public DbSet<VendorTemplate> VendorTemplates => Set<VendorTemplate>();
+    public DbSet<ToolRoutingRule> ToolRoutingRules => Set<ToolRoutingRule>();
 }

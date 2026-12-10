@@ -1,23 +1,12 @@
-@inject Microsoft.Extensions.Configuration.IConfiguration Configuration
-@inject PdfSolverMvc.Services.IGeminiService GeminiService
-@inject PdfSolverMvc.Services.LocalLlmVlmService LocalOllamaService
 @{
     var currentAction = ViewContext.RouteData.Values["action"]?.ToString() ?? "";
-    bool hasApiKey = GeminiService.IsConfigured;
-    int keyCount = GeminiService.ConfiguredKeyCount;
-    var modelChainText = string.Join(" → ", GeminiService.ModelChain);
-    var ollamaModel = LocalOllamaService.ActiveVisionModel;
-    bool ollamaEnabled = LocalOllamaService.IsEnabled;
-    var topBadgeText = hasApiKey
-        ? (ollamaEnabled ? "Gemini + Ollama Ready" : "PdfPig + PaddleOCR + Gemini")
-        : (ollamaEnabled ? "PdfPig + PaddleOCR + Ollama" : "Local (PdfPig + PaddleOCR)");
 }
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>@ViewData["Title"] - L&amp;T Energy Hydrocarbon</title>
+    <title>@ViewData["Title"] - Smart PDF Document Extractor</title>
     <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
@@ -26,38 +15,26 @@
     <header class="lt-navbar">
         <div class="lt-navbar-inner">
             <a class="lt-brand-badge" asp-controller="Pdf" asp-action="Upload">
-                <span class="lt-brand-title">L&amp;T Energy Hydrocarbon</span>
-                <span class="lt-brand-sub">DATASHEET, GRID &amp; REVISION EXTRACTOR</span>
+                <span class="lt-brand-title">PDF Document Extractor</span>
+                <span class="lt-brand-sub">AUTOMATIC TABLES, TEXT &amp; IMAGES</span>
             </a>
 
-            <ul class="lt-top-nav-links">
+            <ul class="lt-top-nav-links ms-auto">
                 <li>
                     <a class="lt-nav-link @(currentAction == "Upload" ? "active" : "")"
                        asp-controller="Pdf" asp-action="Upload">
                         <i class="bi bi-cloud-arrow-up"></i>
-                        <span>1. PDF Upload</span>
+                        <span>Upload</span>
                     </a>
                 </li>
                 <li>
                     <a class="lt-nav-link @(currentAction is "Index" or "Details" ? "active" : "")"
                        asp-controller="Pdf" asp-action="Index">
-                        <i class="bi bi-collection"></i>
-                        <span>2. List Information</span>
+                        <i class="bi bi-folder2-open"></i>
+                        <span>My Documents</span>
                     </a>
                 </li>
             </ul>
-
-            <div class="lt-topbar-right">
-                <span class="lt-status-pill" id="topEngineStatusPill">
-                    <i class="bi @(hasApiKey ? "bi-stars text-warning" : "bi-shield-check text-info")"></i>
-                    <span id="topEngineStatusText">@topBadgeText</span>
-                </span>
-
-                <button type="button" class="lt-api-settings-btn" data-bs-toggle="modal" data-bs-target="#apiKeyStatusModal" title="AI Engine, Gemini API Keys &amp; Ollama Controls">
-                    <i class="bi @(hasApiKey ? "bi-key-fill text-success" : "bi-cpu text-info")"></i>
-                    <span>AI &amp; Ollama</span>
-                </button>
-            </div>
         </div>
     </header>
 
@@ -82,131 +59,12 @@
 
     <footer class="lt-footer">
         <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mx-auto" style="max-width: 1440px;">
-            <span><strong>Larsen &amp; Toubro</strong> &middot; Engineering Document Extraction System</span>
-            <span>L&amp;T Energy Hydrocarbon</span>
+            <span><strong>PDF Document Extractor</strong> &middot; Ready-to-use Excel, Markdown &amp; Images</span>
+            <span>Automatic Smart Processing</span>
         </div>
     </footer>
 
-    <!-- AI Engine, Gemini API Key & Ollama Control Modal -->
-    <div class="modal fade" id="apiKeyStatusModal" tabindex="-1" aria-labelledby="apiKeyStatusModalLabel" aria-hidden="true">
-        <div class="modal-dialog modal-dialog-centered">
-            <div class="modal-content border-0 shadow">
-                <div class="modal-header" style="background-color: #162238; color: #ffffff;">
-                    <h5 class="modal-title fs-6 fw-bold" id="apiKeyStatusModalLabel">
-                        <i class="bi bi-sliders2 text-warning me-2"></i>AI Engine, Gemini &amp; Ollama Controls
-                    </h5>
-                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal" aria-label="Close"></button>
-                </div>
-                <div class="modal-body small">
-                    <form id="ollamaAntiforgeryForm" class="d-none">@Html.AntiForgeryToken()</form>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Cloud Gemini API</span>
-                        <span class="badge @(hasApiKey ? "bg-success" : "bg-warning text-dark")">
-                            @(hasApiKey ? $"Configured ({keyCount} {(keyCount == 1 ? "key" : "keys")})" : "Not Configured")
-                        </span>
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Gemini Model Chain</span>
-                        <code class="text-dark fw-semibold">@modelChainText</code>
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom">
-                        <span class="text-muted fw-semibold">Local Engines</span>
-                        <span class="badge bg-success">PdfPig + PaddleOCR (OpenCV internal)</span>
-                    </div>
-                    <div class="d-flex justify-content-between align-items-center py-2 border-bottom gap-2">
-                        <div>
-                            <div class="text-muted fw-semibold">Local Ollama (@ollamaModel)</div>
-                            <div class="text-muted" id="modalOllamaMsg" style="font-size: 11px;">
-                                @(ollamaEnabled ? "Enabled (will run locally when needed)." : "Dormant (OFF by default — will NOT run unless you enable it).")
-                            </div>
-                        </div>
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="badge @(ollamaEnabled ? "bg-success" : "bg-secondary")" id="modalOllamaBadge">
-                                @(ollamaEnabled ? "Enabled" : "Off")
-                            </span>
-                            <button type="button"
-                                    class="btn btn-sm @(ollamaEnabled ? "btn-outline-danger" : "btn-outline-primary") text-nowrap"
-                                    id="modalOllamaToggleBtn"
-                                    onclick="toggleOllamaFromUi(@(ollamaEnabled ? "false" : "true"))">
-                                @(ollamaEnabled ? "Turn Off" : "Run Ollama")
-                            </button>
-                        </div>
-                    </div>
-                    <div class="pt-3 text-muted">
-                        Digital PDFs extract locally via <strong>PdfPig</strong> and scanned pages via built-in offline <strong>PaddleOCR</strong> (0 AI tokens). Cloud <strong>Gemini</strong> handles complex pages when needed; <strong>Ollama</strong> stays OFF until you click <em>Run Ollama</em> or select Mode 4.
-                    </div>
-                </div>
-                <div class="modal-footer border-top-0">
-                    <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Close</button>
-                </div>
-            </div>
-        </div>
-    </div>
-
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script>
-        async function toggleOllamaFromUi(enable) {
-            const btn = document.getElementById('modalOllamaToggleBtn');
-            const badge = document.getElementById('modalOllamaBadge');
-            const msgEl = document.getElementById('modalOllamaMsg');
-            const topText = document.getElementById('topEngineStatusText');
-            const uploadSwitch = document.getElementById('useOllamaSwitch');
-            const uploadBadge = document.getElementById('uploadOllamaStateBadge');
-            const tokenInput = document.querySelector('#ollamaAntiforgeryForm input[name="__RequestVerificationToken"], input[name="__RequestVerificationToken"]');
-
-            if (btn) {
-                btn.disabled = true;
-                btn.textContent = enable ? 'Starting...' : 'Stopping...';
-            }
-
-            try {
-                const body = new URLSearchParams();
-                body.append('enable', enable ? 'true' : 'false');
-                if (tokenInput) body.append('__RequestVerificationToken', tokenInput.value);
-
-                const res = await fetch('/Pdf/ToggleOllama', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8' },
-                    body: body.toString()
-                });
-                const data = await res.json();
-                const isOn = !!data.enabled;
-
-                if (badge) {
-                    badge.className = 'badge ' + (isOn ? 'bg-success' : 'bg-secondary');
-                    badge.textContent = isOn ? 'Enabled' : 'Off';
-                }
-                if (btn) {
-                    btn.className = 'btn btn-sm text-nowrap ' + (isOn ? 'btn-outline-danger' : 'btn-outline-primary');
-                    btn.textContent = isOn ? 'Turn Off' : 'Run Ollama';
-                    btn.setAttribute('onclick', `toggleOllamaFromUi(${isOn ? 'false' : 'true'})`);
-                }
-                if (msgEl && data.message) {
-                    msgEl.textContent = data.message;
-                }
-                if (topText) {
-                    const hasGemini = @(hasApiKey ? "true" : "false");
-                    topText.textContent = hasGemini
-                        ? (isOn ? 'Gemini + Ollama Ready' : 'Local + Gemini Ready')
-                        : (isOn ? 'Local + Ollama Ready' : 'Local Mode');
-                }
-                if (uploadSwitch) {
-                    uploadSwitch.checked = isOn;
-                }
-                if (uploadBadge) {
-                    uploadBadge.className = 'badge ' + (isOn ? 'bg-success' : 'bg-secondary');
-                    uploadBadge.textContent = isOn ? 'ON' : 'OFF';
-                }
-                if (typeof syncToolIndicator === 'function') {
-                    syncToolIndicator();
-                }
-            } catch (err) {
-                if (msgEl) msgEl.textContent = 'Could not toggle Ollama status cleanly.';
-            } finally {
-                if (btn) btn.disabled = false;
-            }
-        }
-    </script>
     @await RenderSectionAsync("Scripts", required: false)
 </body>
 </html>

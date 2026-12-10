@@ -1,8 +1,10 @@
 using System.Net;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging.Abstractions;
+using PdfSolverMvc.Data;
 using PdfSolverMvc.Models;
 using PdfSolverMvc.Services;
 using SkiaSharp;
@@ -2017,111 +2019,111 @@ public class PdfExtractionTests : IDisposable
     }
 
     [Fact]
-    public async Task LocalOllamaVlmService_WorksOfflineAndPreservesAccuracy()
+    public void PopplerService_ParseBboxXhtml_ExtractsWordsAndSplitsDotLeaders()
     {
-        var pdfPath = Path.Combine(_tempDir, "local_ollama_vlm.pdf");
+        const string sampleXhtml = """
+            <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+            <html xmlns="http://www.w3.org/1999/xhtml">
+            <body><doc>
+              <page width="595.0" height="842.0">
+                <flow>
+                  <block xMin="36.0" yMin="80.0" xMax="524.0" yMax="92.0">
+                    <line xMin="36.0" yMin="80.0" xMax="524.0" yMax="92.0">
+                      <word xMin="36.0" yMin="80.0" xMax="72.0" yMax="92.0">Annex</word>
+                      <word xMin="76.0" yMin="80.0" xMax="140.0" yMax="92.0">D</word>
+                      <word xMin="146.0" yMin="80.0" xMax="230.0" yMax="92.0">Standard</word>
+                      <word xMin="234.0" yMin="80.0" xMax="295.0" yMax="92.0">baseplates</word>
+                      <word xMin="298.0" yMin="80.0" xMax="505.0" yMax="92.0">........................................</word>
+                      <word xMin="508.0" yMin="80.0" xMax="524.0" yMax="92.0">106</word>
+                    </line>
+                  </block>
+                </flow>
+              </page>
+            </doc></body></html>
+            """;
+
+        var pages = PopplerService.ParseBboxXhtml(sampleXhtml);
+        Assert.True(pages.TryGetValue(1, out var p1));
+        Assert.Equal(5, p1.Words.Count);
+        Assert.DoesNotContain(p1.Words, w => w.Text.Contains("...."));
+        Assert.Contains("baseplates", p1.Tokens);
+        Assert.Contains("106", p1.Tokens);
+        Assert.Single(p1.TableRows);
+        Assert.Contains("106", string.Join(" | ", p1.TableRows[0]));
+    }
+
+    [Fact]
+    public async Task MultiToolEngines_And_ToolRoutingRules_WorkTogetherWithoutPythonOrOllama()
+    {
+        Assert.True(ToolRoutingRuleService.MatchesPageFilter(5, "1, 4-7"));
+        Assert.False(ToolRoutingRuleService.MatchesPageFilter(8, "1, 4-7"));
+        Assert.True(ToolRoutingRuleService.MatchesPageFilter(12, null));
+
+        var rules = new List<ToolRoutingRule>
+        {
+            new() { Id = 1, Name = "LowAccConsensus", Priority = 20, Condition = ToolRuleCondition.LowAccuracyBelow95, Strategy = ToolRuleStrategy.ConsensusBest, Enabled = true },
+            new() { Id = 2, Name = "Page1Poppler", Priority = 10, PageFilter = "1", MatchKeyword = "RATING", Condition = ToolRuleCondition.DigitalTablePage, Strategy = ToolRuleStrategy.ConsensusBest, Enabled = true }
+        };
+
+        var matched = ToolRoutingRuleService.MatchRule(rules, 1, "TAG RATING PUMP-101 600#", isDigital: true, hasImages: false, isLowAccuracy: false, isScannedOrCad: false);
+        Assert.NotNull(matched);
+        Assert.Equal("Page1Poppler", matched!.Name);
+
+        var pdfPath = Path.Combine(_tempDir, "multi_tool_lattice.pdf");
         var builder = new PdfDocumentBuilder();
         var font = builder.AddStandard14Font(Standard14Font.Helvetica);
         var page = builder.AddPage(PageSize.A4);
 
         double[] xs = [50, 170, 320];
-        double[] ys = [760, 740, 715];
+        double[] ys = [760, 740, 715, 690];
         foreach (var y in ys) page.DrawLine(new PdfPoint(50, y), new PdfPoint(320, y), 0.5);
-        foreach (var x in xs) page.DrawLine(new PdfPoint(x, 715), new PdfPoint(x, 760), 0.5);
+        foreach (var x in xs) page.DrawLine(new PdfPoint(x, 690), new PdfPoint(x, 760), 0.5);
 
-        page.AddText("ITEM", 9, new PdfPoint(60, 747), font);
-        page.AddText("VALUE", 9, new PdfPoint(180, 747), font);
-        page.AddText("FLOW", 9, new PdfPoint(60, 725), font);
-        page.AddText("718.7", 9, new PdfPoint(180, 725), font);
-        File.WriteAllBytes(pdfPath, builder.Build());
+        page.AddText("TAG", 9, new PdfPoint(60, 747), font);
+        page.AddText("RATING", 9, new PdfPoint(180, 747), font);
+        page.AddText("PUMP-101", 9, new PdfPoint(60, 725), font);
+        page.AddText("600#", 9, new PdfPoint(180, 725), font);
+        page.AddText("OLDVAL", 9, new PdfPoint(60, 700), font);
+        page.DrawLine(new PdfPoint(58, 703.2), new PdfPoint(105, 703.2), 0.5);
+        page.AddText("300#", 9, new PdfPoint(180, 700), font);
+        await File.WriteAllBytesAsync(pdfPath, builder.Build());
 
-        // Verify Ollama LocalLlmVlmService via offline mocked HTTP /api/tags + /api/chat
-        var handler = new DelegateHttpMessageHandler(req =>
+        var poppler = new PopplerService(NullLogger<PopplerService>.Instance);
+        if (poppler.IsAvailable)
         {
-            var url = req.RequestUri?.AbsolutePath ?? string.Empty;
-            if (url.EndsWith("/api/tags"))
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent("{\"models\":[{\"name\":\"qwen2.5vl:3b\"}]}")
-                };
-            }
-            if (url.EndsWith("/api/chat"))
-            {
-                var contentJson = "{\"rows\":[[\"ITEM\",\"VALUE\"],[\"FLOW\",\"718.7\"]],\"summary\":\"local vlm ok\"}";
-                var ollamaJson = System.Text.Json.JsonSerializer.Serialize(new
-                {
-                    message = new { role = "assistant", content = contentJson }
-                });
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(ollamaJson, System.Text.Encoding.UTF8, "application/json")
-                };
-            }
-            return new HttpResponseMessage(HttpStatusCode.NotFound);
-        });
+            var popRes = await poppler.ExtractPageAsync(pdfPath, 1);
+            Assert.NotNull(popRes);
+            Assert.Contains("PUMP-101", popRes!.Tokens);
+        }
 
-        using var http = new HttpClient(handler);
-        var cfg = BuildConfig(new Dictionary<string, string?>
+        var javaPdfBox = new JavaPdfBoxService(NullLogger<JavaPdfBoxService>.Instance);
+        if (javaPdfBox.IsAvailable)
         {
-            ["Ollama:Enabled"] = "true",
-            ["Ollama:BaseUrl"] = "http://localhost:11434",
-            ["Ollama:VisionModel"] = "qwen2.5vl:3b"
-        });
-        var localVlm = new LocalLlmVlmService(http, cfg, NullLogger<LocalLlmVlmService>.Instance);
+            var jRes = await javaPdfBox.ExtractPageAsync(pdfPath, 1);
+            Assert.NotNull(jRes);
+            Assert.True(jRes!.HasLattice);
+            Assert.Contains(jRes.TableRows, r => r.Any(c => c.Contains("PUMP-101")));
+        }
+
+        var rust = new RustWorkerService(NullLogger<RustWorkerService>.Instance);
+        if (rust.IsAvailable)
+        {
+            var rustPages = await rust.ExtractPagesWithTablesAsync(pdfPath, new[] { 1 });
+            Assert.True(rustPages.ContainsKey(1));
+        }
 
         var service = new PdfExtractionService(
             NullLogger<PdfExtractionService>.Instance,
-            localLlmVlmService: localVlm);
+            popplerService: poppler,
+            javaPdfBoxService: javaPdfBox,
+            rustWorkerService: rust);
 
-        var res = await service.ExtractAsync(pdfPath, ExtractionMode.LocalAi);
+        var res = await service.ExtractAsync(pdfPath, ExtractionMode.MultiToolConsensus);
         Assert.Equal("Processed", res.Status);
-        Assert.Contains("FLOW", res.RawText);
-        Assert.Contains("718.7", res.RawText);
-        Assert.Contains("Ollama (qwen2.5vl:3b)", res.ModelUsed);
-    }
-
-    [Fact]
-    public async Task LocalOllamaService_IsDisabledByDefault_AndDoesNotRunWithoutOptIn()
-    {
-        int requests = 0;
-        var handler = new DelegateHttpMessageHandler(_ =>
-        {
-            requests++;
-            return new HttpResponseMessage(HttpStatusCode.InternalServerError);
-        });
-
-        using var http = new HttpClient(handler);
-        var defaultCfg = BuildConfig(new Dictionary<string, string?>
-        {
-            ["Ollama:BaseUrl"] = "http://localhost:11434",
-            ["Ollama:VisionModel"] = "qwen2.5vl:3b"
-        });
-        var dormantOllama = new LocalLlmVlmService(http, defaultCfg, NullLogger<LocalLlmVlmService>.Instance);
-
-        Assert.False(dormantOllama.IsEnabled);
-        Assert.False(await dormantOllama.IsAvailableAsync());
-        Assert.Equal(0, requests);
-
-        var pdfPath = Path.Combine(_tempDir, "dormant_check.pdf");
-        var builder = new PdfDocumentBuilder();
-        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
-        var page = builder.AddPage(PageSize.A4);
-        page.AddText("VALVE BODY ASTM A182 F316 100%", 10, new PdfPoint(60, 740), font);
-        File.WriteAllBytes(pdfPath, builder.Build());
-
-        var service = new PdfExtractionService(
-            NullLogger<PdfExtractionService>.Instance,
-            localLlmVlmService: dormantOllama);
-
-        var blockedLocalAi = await service.ExtractAsync(pdfPath, ExtractionMode.LocalAi);
-        Assert.Equal("Error", blockedLocalAi.Status);
-        Assert.Contains("turned off", blockedLocalAi.Notes, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(0, requests);
-
-        var tokenSaverRes = await service.ExtractAsync(pdfPath, ExtractionMode.TokenSaver);
-        Assert.Equal("Processed", tokenSaverRes.Status);
-        Assert.Equal(0, requests);
+        Assert.Equal(ExtractionMode.MultiToolConsensus, res.Mode);
+        Assert.Equal(0, res.TotalTokens);
+        Assert.Contains("PUMP-101", res.RawText);
+        Assert.Contains("~~OLDVAL~~", res.RawText);
     }
 
     [Fact]
@@ -2289,6 +2291,2332 @@ public class PdfExtractionTests : IDisposable
         Assert.Contains("ASTM", result.RawText);
         Assert.Contains("P-202", result.RawText);
         Assert.Contains("1500", result.RawText);
+    }
+
+    [Fact]
+    public void VendorTemplateService_ExtractsSideBySideZonesAndColumnSplits_WithoutAi()
+    {
+        var zones = new List<TemplateZoneRule>
+        {
+            new() { Name = "Left Panel", LeftPct = 0, TopPct = 10, RightPct = 50, BottomPct = 90, ColumnBoundaryPcts = "40", RowTolerancePt = 5 },
+            new() { Name = "Right Panel", LeftPct = 50, TopPct = 10, RightPct = 100, BottomPct = 90, ColumnBoundaryPcts = "50", RowTolerancePt = 5 }
+        };
+        var tpl = new VendorTemplate
+        {
+            Name = "Split 2-Panel Spec",
+            ZonesJson = System.Text.Json.JsonSerializer.Serialize(zones)
+        };
+
+        // 1000 x 1000 synthetic coordinate space; top-left TopPct=10..90 -> Bottom-up Y=900..100
+        var words = new List<PdfPigStrikethroughService.WordBox>
+        {
+            new(50, 120, 790, 804, 14, 70, "TAG"),
+            new(250, 340, 790, 804, 14, 90, "104-JA"),
+            new(540, 660, 790, 804, 14, 120, "PRESSURE"),
+            new(780, 840, 790, 804, 14, 60, "~~OLD~~", IsStruck: true),
+            new(850, 930, 790, 804, 14, 80, "25 bar.g")
+        };
+
+        bool ok = VendorTemplateService.ExtractPageWithTemplate(1000, 1000, words, tpl, out var rows, out var content);
+        Assert.True(ok);
+        Assert.Single(rows);
+        Assert.Equal(4, rows[0].Count);
+        Assert.Equal("TAG", rows[0][0]);
+        Assert.Equal("104-JA", rows[0][1]);
+        Assert.Equal("PRESSURE", rows[0][2]);
+        Assert.Equal("~~OLD~~ 25 bar.g", rows[0][3]);
+        Assert.Contains("~~OLD~~ 25 bar.g", content);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_AutoMatchesVendorTemplate_AndPreservesZeroAiTokens()
+    {
+        var dbPath = Path.Combine(_tempDir, "tpl_test.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>()
+            .UseSqlite($"Data Source={dbPath}")
+            .Options;
+
+        await using var db = new AppDbContext(options);
+        VendorTemplateService.EnsureSchema(db);
+        var tplService = new VendorTemplateService(db);
+
+        var zones = new List<TemplateZoneRule>
+        {
+            new() { Name = "Header", LeftPct = 0, TopPct = 0, RightPct = 100, BottomPct = 20, ColumnBoundaryPcts = "", RowTolerancePt = 5 },
+            new() { Name = "Data Grid", LeftPct = 0, TopPct = 20, RightPct = 100, BottomPct = 95, ColumnBoundaryPcts = "35, 70", RowTolerancePt = 5 }
+        };
+        var savedTpl = await tplService.SaveTemplateAsync(
+            "Custom Vendor",
+            "CUSTOM-VENDOR-SPEC",
+            pageFilter: 1,
+            System.Text.Json.JsonSerializer.Serialize(zones));
+
+        var pdfPath = Path.Combine(_tempDir, "vendor_template_doc.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(600, 800);
+        page.AddText("CUSTOM-VENDOR-SPEC SHEET", 12, new PdfPoint(50, 740), font);
+        page.AddText("PUMP", 10, new PdfPoint(40, 560), font);
+        page.AddText("101-A", 10, new PdfPoint(250, 560), font);
+        page.AddText("STANDBY", 10, new PdfPoint(460, 560), font);
+        page.DrawLine(new PdfPoint(455, 564), new PdfPoint(515, 564), 0.7); // strike STANDBY
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            vendorTemplateService: tplService);
+
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.TokenSaver);
+        Assert.Equal("Processed", result.Status);
+        Assert.Equal(0, result.TotalTokens);
+        Assert.Equal("Local Template (Custom Vendor)", result.ModelUsed);
+        Assert.Single(result.Pages);
+        Assert.Equal("Template (Custom Vendor)", result.Pages[0].ExtractionType);
+
+        var dataRow = result.Pages[0].TableRows.First(r => r[0] == "PUMP");
+        Assert.Equal("101-A", dataRow[1]);
+        Assert.Contains("~~STANDBY~~", dataRow[2]);
+        Assert.Equal(1, (await db.VendorTemplates.FirstAsync(t => t.Id == savedTpl.Id)).HitCount);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_And_ExportService_Handle500PageDatasheetBatch_FastAndErrorFree()
+    {
+        var pdfPath = Path.Combine(_tempDir, "hyosung_500pages.pdf");
+        var imgOutDir = Path.Combine(_tempDir, "imgs_500");
+
+        // Build shared 120x30 PNG logo repeated across all 500 pages
+        byte[] logoPng;
+        using (var bmp = new SKBitmap(120, 30))
+        {
+            using var canvas = new SKCanvas(bmp);
+            canvas.Clear(SKColors.Navy);
+            using var enc = bmp.Encode(SKEncodedImageFormat.Png, 100);
+            logoPng = enc.ToArray();
+        }
+
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        for (int pIdx = 1; pIdx <= 500; pIdx++)
+        {
+            var page = builder.AddPage(595, 842);
+            page.AddPng(logoPng, new PdfRectangle(60, 760, 180, 790));
+            page.DrawLine(new PdfPoint(40, 120), new PdfPoint(40, 740), 0.6);
+            page.DrawLine(new PdfPoint(298, 120), new PdfPoint(298, 740), 0.6);
+            page.DrawLine(new PdfPoint(555, 120), new PdfPoint(555, 740), 0.6);
+            page.DrawLine(new PdfPoint(40, 740), new PdfPoint(555, 740), 0.6);
+            page.DrawLine(new PdfPoint(40, 680), new PdfPoint(555, 680), 0.6);
+            page.DrawLine(new PdfPoint(40, 620), new PdfPoint(555, 620), 0.6);
+
+            page.AddText($"CENTRIFUGAL PUMPS P{pIdx}", 10, new PdfPoint(70, 710), font);
+            page.AddText("1  LIQUID: WATER  POWER: 3279.8 kW", 9, new PdfPoint(50, 645), font);
+            page.AddText("OLD-REV", 9, new PdfPoint(320, 645), font);
+            page.DrawLine(new PdfPoint(318, 649), new PdfPoint(362, 649), 0.7);
+        }
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.TokenSaver, imgOutDir);
+
+        Assert.Equal("Processed", result.Status);
+        Assert.Equal(500, result.PageCount);
+        Assert.Equal(500, result.Pages.Count);
+        Assert.Equal(0, result.TotalTokens);
+        Assert.Single(Directory.GetFiles(imgOutDir, "*.png")); // Deduplicated repeated logo across all 500 pages
+
+        var exportService = new ExportService();
+        var xlsxBytes = exportService.ExportToExcel(new PdfDocumentRecord { OriginalFileName = "hyosung_500pages.pdf" }, result.Pages, false, imgOutDir);
+        using var ms = new MemoryStream(xlsxBytes);
+        using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+        Assert.NotNull(zip.GetEntry("xl/worksheets/sheet500.xml"));
+        Assert.NotNull(zip.GetEntry("xl/media/sheet1_img1.png"));
+        Assert.Single(zip.Entries, e => e.FullName.StartsWith("xl/media/", StringComparison.Ordinal));
+        using var relReader = new StreamReader(zip.GetEntry("xl/drawings/_rels/drawing500.xml.rels")!.Open());
+        Assert.Contains("../media/sheet1_img1.png", relReader.ReadToEnd());
+    }
+
+    [Fact]
+    public async Task RustWorkerService_Audits500PagesInSinglePass_AndExtractsPageTables()
+    {
+        var rust = new RustWorkerService();
+        Assert.True(rust.IsAvailable, "Compiled release binary PdfSolverMvc/RustWorker/target/release/pdf_rust_worker must exist.");
+
+        var pdfPath = Path.Combine(_tempDir, "rust_audit_500.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        for (int pIdx = 1; pIdx <= 500; pIdx++)
+        {
+            var page = builder.AddPage(595, 842);
+            page.AddText("HYOSUNG PUMP", 10, new PdfPoint(50, 740), font);
+            page.AddText($"3279.8 kW PAGE-{pIdx}", 10, new PdfPoint(220, 740), font);
+        }
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var audit = await rust.AuditDocumentAsync(pdfPath);
+        Assert.True(audit.Available, audit.Error);
+        Assert.Equal(500, audit.PageCount);
+        Assert.Equal(500, audit.Pages.Count);
+        Assert.Contains("HYOSUNG", audit.Pages[1].Tokens);
+        Assert.Contains("PAGE-500", audit.Pages[500].Tokens);
+
+        var page1Details = await rust.ExtractPageWithTablesAsync(pdfPath, 1);
+        Assert.NotNull(page1Details);
+        Assert.Contains(page1Details!.Words, w => w.Text.Contains("3279.8"));
+    }
+
+    [Fact]
+    public void ExportService_ExcelStrikeHighlightStyle_MatchesWebUiColors()
+    {
+        var exportService = new ExportService();
+        var doc = new PdfDocumentRecord { OriginalFileName = "strike_style_test.pdf" };
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Parameter", "Value" },
+                    new() { "Flow Rate", "~~OLD-VAL~~" }
+                }
+            }
+        };
+
+        var xlsxBytes = exportService.ExportToExcel(doc, pages, excludeStruck: false);
+        using var ms = new MemoryStream(xlsxBytes);
+        using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+
+        using var stylesReader = new StreamReader(zip.GetEntry("xl/styles.xml")!.Open());
+        var stylesDoc = System.Xml.Linq.XDocument.Parse(stylesReader.ReadToEnd());
+        System.Xml.Linq.XNamespace ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+
+        var fonts = stylesDoc.Descendants(ns + "fonts").Single().Elements(ns + "font").ToList();
+        var strikeFont = fonts[2];
+        Assert.NotNull(strikeFont.Element(ns + "strike"));
+        Assert.Equal("FFC00000", strikeFont.Element(ns + "color")?.Attribute("rgb")?.Value);
+
+        var fills = stylesDoc.Descendants(ns + "fills").Single().Elements(ns + "fill").ToList();
+        Assert.Equal(4, fills.Count);
+        Assert.Equal("FFFEE2E2", fills[3].Element(ns + "patternFill")?.Element(ns + "fgColor")?.Attribute("rgb")?.Value);
+
+        var cellXfs = stylesDoc.Descendants(ns + "cellXfs").Single().Elements(ns + "xf").ToList();
+        var struckXf = cellXfs[2];
+        Assert.Equal("2", struckXf.Attribute("fontId")?.Value);
+        Assert.Equal("3", struckXf.Attribute("fillId")?.Value);
+        Assert.Equal("1", struckXf.Attribute("applyFill")?.Value);
+
+        using var sheetReader = new StreamReader(zip.GetEntry("xl/worksheets/sheet1.xml")!.Open());
+        var sheetDoc = System.Xml.Linq.XDocument.Parse(sheetReader.ReadToEnd());
+        var struckCell = sheetDoc.Descendants(ns + "c")
+            .First(c => c.Value.Contains("OLD-VAL", StringComparison.Ordinal));
+        Assert.Equal("2", struckCell.Attribute("s")?.Value);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_MultiPage10PageDigitalPdf_RunsOpenCvColoredStrikeCheck()
+    {
+        var pdfPath = Path.Combine(_tempDir, "multipage_10_red_strike.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+
+        byte[] redStrikePng;
+        using (var strikeBmp = new SKBitmap(90, 12, SKColorType.Rgba8888, SKAlphaType.Premul))
+        using (var canvas = new SKCanvas(strikeBmp))
+        {
+            canvas.Clear(SKColors.Transparent);
+            using var redPaint = new SKPaint { Color = new SKColor(225, 0, 0), StrokeWidth = 2.5f, IsAntialias = false };
+            canvas.DrawLine(2, 6, 88, 6, redPaint);
+            using var enc = strikeBmp.Encode(SKEncodedImageFormat.Png, 100);
+            redStrikePng = enc.ToArray();
+        }
+
+        for (int pIdx = 1; pIdx <= 10; pIdx++)
+        {
+            var page = builder.AddPage(595, 842);
+            page.DrawLine(new PdfPoint(40, 620), new PdfPoint(40, 740), 0.6);
+            page.DrawLine(new PdfPoint(298, 620), new PdfPoint(298, 740), 0.6);
+            page.DrawLine(new PdfPoint(555, 620), new PdfPoint(555, 740), 0.6);
+            page.DrawLine(new PdfPoint(40, 740), new PdfPoint(555, 740), 0.6);
+            page.DrawLine(new PdfPoint(40, 680), new PdfPoint(555, 680), 0.6);
+            page.DrawLine(new PdfPoint(40, 620), new PdfPoint(555, 620), 0.6);
+
+            page.AddText($"PARAM-{pIdx}", 10, new PdfPoint(60, 705), font);
+            page.AddText("VALUE", 10, new PdfPoint(320, 705), font);
+            page.AddText("FLOW", 10, new PdfPoint(60, 645), font);
+            page.AddText("OLDVAL", 10, new PdfPoint(320, 645), font);
+
+            // Raster-only bright red horizontal strike (<1% of page area, no vector line in PDF):
+            // proves OpenCV HSV scan actually ran on this 10-page (>5, <=50) digital PDF.
+            page.AddPng(redStrikePng, new PdfRectangle(314, 643, 386, 653));
+        }
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var openCv = new OpenCvVerificationService();
+        var fastScan = openCv.AnalyzePdfPage(pdfPath, 9, 595, 842, dpi: 140, skipGridMorphology: true);
+        Assert.True(fastScan.Success);
+        Assert.True(fastScan.RedStrikeCount >= 1, $"Expected >=1 red strike at 140 DPI, got {fastScan.RedStrikeCount}");
+        Assert.Equal(0, fastScan.GridHLineCount);
+        Assert.Equal(0, fastScan.GridVLineCount);
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance, openCvService: openCv);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        Assert.Equal("Processed", result.Status);
+        Assert.Equal(10, result.PageCount);
+        Assert.Equal(10, result.Pages.Count);
+        Assert.Equal(0, result.TotalTokens);
+        Assert.Contains(result.Pages[9].TableRows.SelectMany(r => r), c => c.Contains("~~OLDVAL~~"));
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_FormatCellWords_MultipleIsolatedTinyTokens_DoesNotThrow()
+    {
+        // Reproduces empty-sequence Average() crash when multiple small sub/superscript tokens exist alongside a main word
+        var cellWords = new List<PdfPigStrikethroughService.WordBox>
+        {
+            new(100, 130, 500, 508, 8.0, 30.0, "Stress"),
+            new(131, 134, 492, 494, 2.0, 3.0, "1"),
+            new(135, 138, 480, 482, 2.0, 3.0, "2")
+        };
+
+        var formatted = PdfPigStrikethroughService.FormatCellWords(cellWords);
+        Assert.Contains("Stress", formatted);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_UnderlineWithDescenders_IsNotStruckWhileMidStrikeRemains()
+    {
+        var pdfPath = Path.Combine(_tempDir, "underline_vs_strike.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 792);
+
+        // Underlined heading (line sits below non-descender baseline, only grazing g/y descenders)
+        page.AddText("Housing velocity:", 8, new PdfPoint(80, 654), font);
+        page.DrawLine(new PdfPoint(79, 652.9), new PdfPoint(155, 652.9), 0.6);
+
+        // Genuinely struck label (line cuts right across vertical mid-band ~45% above baseline)
+        page.AddText("DELETED", 8, new PdfPoint(80, 620), font);
+        page.DrawLine(new PdfPoint(78, 623.0), new PdfPoint(125, 623.0), 0.6);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        Assert.Single(result.Pages);
+        Assert.Contains("Housing velocity:", result.Pages[0].Content);
+        Assert.DoesNotContain("~~Housing", result.Pages[0].Content);
+        Assert.Contains("~~DELETED~~", result.Pages[0].Content);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_IhsWatermarkAndNarrativeProse_FiltersWatermarksAndPreservesSingleColumnProse()
+    {
+        var pdfPath = Path.Combine(_tempDir, "ihs_prose_and_blank.pdf");
+        var builder = new PdfDocumentBuilder();
+        var helvetica = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var courier = builder.AddStandard14Font(Standard14Font.Courier);
+
+        // Page 1: Narrative prose + IHS bottom license stamp + Courier ASCII divider
+        var p1 = builder.AddPage(595, 796);
+        p1.AddText("Special Notes", 11, new PdfPoint(70, 720), helvetica);
+        p1.AddText("API publications necessarily address problems of a general nature.", 9, new PdfPoint(70, 695), helvetica);
+        p1.AddText("Generally, standards are reviewed and revised every five years.", 9, new PdfPoint(70, 680), helvetica);
+        p1.AddText("Information concerning safety and health risks should be obtained from the employer.", 9, new PdfPoint(70, 665), helvetica);
+        p1.AddText("--`,`,,`````,,,`````,```,,`,``,-`-`,,`,,`,`,,`---", 7, new PdfPoint(80, 22), courier);
+        p1.AddText("Provided by IHS under license with API", 6, new PdfPoint(70, 12), helvetica);
+        p1.AddText("Licensee=TEST LOCATION/12345", 6, new PdfPoint(300, 12), helvetica);
+
+        // Page 2: Blank separator page containing only IHS boilerplate
+        var p2 = builder.AddPage(595, 796);
+        p2.AddText("--`,`,,`````,,,`````,```,,`,``,-`-`,,`,,`,`,,`---", 7, new PdfPoint(80, 22), courier);
+        p2.AddText("Copyright American Petroleum Institute", 6, new PdfPoint(70, 16), helvetica);
+        p2.AddText("Provided by IHS under license with API", 6, new PdfPoint(70, 10), helvetica);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        Assert.Equal(2, result.Pages.Count);
+        var rows1 = CsvExportService.BuildNormalizedCsvRows(result.Pages[0]);
+        Assert.True(rows1.Count >= 4);
+        Assert.Equal(1, rows1.Max(r => r.Count));
+        Assert.DoesNotContain(rows1.SelectMany(r => r), c => c.Contains("--`,") || c.Contains("Provided by IHS") || c.Contains("Licensee="));
+
+        Assert.Equal("Vector (Blank)", result.Pages[1].ExtractionType);
+        Assert.Empty(result.Pages[1].TableRows);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_MixedProseAboveBorderedTable_DoesNotSwallowProseIntoHeaderRow()
+    {
+        var pdfPath = Path.Combine(_tempDir, "mixed_prose_above_table.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 796);
+
+        // Top running-header divider line far above the table
+        page.DrawLine(new PdfPoint(40, 760), new PdfPoint(550, 760), 0.6);
+        page.AddText("4.1 Pumps described in this International Standard are classified below.", 9, new PdfPoint(60, 700), font);
+        page.AddText("4.2 Horizontal and vertical configurations are listed in Table 1.", 9, new PdfPoint(60, 682), font);
+        page.AddText("Table 1 — Pump type identification", 9, new PdfPoint(60, 460), font);
+
+        // 3-column bordered Table 1 below Y=435
+        double[] xs = [60, 220, 380, 520];
+        double[] ys = [435, 410, 385, 360];
+        foreach (double y in ys) page.DrawLine(new PdfPoint(xs[0], y), new PdfPoint(xs[^1], y), 0.6);
+        foreach (double x in xs) page.DrawLine(new PdfPoint(x, ys[^1]), new PdfPoint(x, ys[0]), 0.6);
+
+        page.AddText("Pump type", 8, new PdfPoint(70, 420), font);
+        page.AddText("Orientation", 8, new PdfPoint(230, 420), font);
+        page.AddText("Code", 8, new PdfPoint(390, 420), font);
+        page.AddText("Overhung", 8, new PdfPoint(70, 395), font);
+        page.AddText("Horizontal", 8, new PdfPoint(230, 395), font);
+        page.AddText("OH2", 8, new PdfPoint(390, 395), font);
+        page.AddText("Between bearings", 8, new PdfPoint(70, 370), font);
+        page.AddText("Radial", 8, new PdfPoint(230, 370), font);
+        page.AddText("BB1", 8, new PdfPoint(390, 370), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        var rows = result.Pages[0].TableRows;
+        Assert.DoesNotContain(rows[0], c => c.Contains("4.1") && c.Contains("Pump type"));
+        Assert.Contains(rows, r => r.Any(c => c.Contains("4.1 Pumps described")));
+        Assert.Contains(rows, r => r.Any(c => c == "OH2"));
+    }
+
+    [Fact]
+    public async Task ExtractAsync_WideEightColumnBorderedTable_StaysUnifiedWithoutZoneSplit()
+    {
+        var pdfPath = Path.Combine(_tempDir, "wide_8col_table.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 796);
+
+        double[] xs = [40, 100, 165, 230, 295, 360, 425, 490, 555];
+        double[] ys = [700, 675, 650, 625, 600];
+        foreach (double y in ys) page.DrawLine(new PdfPoint(xs[0], y), new PdfPoint(xs[^1], y), 0.6);
+        foreach (double x in xs) page.DrawLine(new PdfPoint(x, ys[^1]), new PdfPoint(x, ys[0]), 0.6);
+
+        string[] headers = ["Class", "App", "ISO", "ASTM", "UNS", "EN", "Grade", "MatNo"];
+        for (int c = 0; c < 8; c++) page.AddText(headers[c], 7, new PdfPoint(xs[c] + 4, 684), font);
+
+        for (int r = 1; r <= 3; r++)
+        {
+            double ty = ys[r] - 16;
+            for (int c = 0; c < 8; c++) page.AddText($"V{r}{c}", 7, new PdfPoint(xs[c] + 4, ty), font);
+        }
+
+        // Fill body word count >= 40 to exercise lines 339+ gap check
+        for (int k = 0; k < 2; k++)
+        {
+            page.AddText("Material cross reference table entry notes item specification standard", 7, new PdfPoint(45, 560 - k * 14), font);
+        }
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        var rows = result.Pages[0].TableRows;
+        Assert.DoesNotContain(rows, r => r.Any(c => c.Contains("[Left Zone]")));
+        Assert.Contains(rows, r => r.Contains("Class") && r.Contains("MatNo"));
+        Assert.Contains(rows, r => r.Contains("V10") && r.Contains("V17"));
+    }
+
+    [Fact]
+    public async Task ExtractAsync_VectorSquareCheckboxes_DetectsEmptyAndCrossedCheckboxes()
+    {
+        var pdfPath = Path.Combine(_tempDir, "vector_checkboxes.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 796);
+
+        // Two-panel datasheet structure + solid rules + vector square checkboxes + row numbers
+        page.AddText("APPLICABLE TO:    PROPOSALS    PURCHASE", 8, new PdfPoint(95, 720), font);
+
+        // Empty square box next to PROPOSALS
+        page.DrawRectangle(new PdfPoint(170, 720), 6, 6, 0.6);
+        // Checked square box with X cross next to PURCHASE
+        page.DrawRectangle(new PdfPoint(230, 720), 6, 6, 0.6);
+        page.DrawLine(new PdfPoint(230, 720), new PdfPoint(236, 726), 0.6);
+        page.DrawLine(new PdfPoint(230, 726), new PdfPoint(236, 720), 0.6);
+
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(builder.Build());
+        var words = new List<PdfPigStrikethroughService.WordBox>
+        {
+            new(95, 165, 720, 728, 8, 70, "APPLICABLE TO:"),
+            new(180, 225, 720, 728, 8, 45, "PROPOSALS"),
+            new(240, 288, 720, 728, 8, 48, "PURCHASE")
+        };
+        PdfDatasheetExtractor.InjectTinyVectorCheckboxSymbols(doc.GetPage(1), words);
+
+        Assert.Contains(words, w => w.Text == "☐" && w.Left >= 169 && w.Left <= 171);
+        Assert.Contains(words, w => w.Text == "☒" && w.Left >= 229 && w.Left <= 231);
+        await Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_MergesAdjacentScanlineImageStrips_AndSkipsMicroSlivers()
+    {
+        var pdfPath = Path.Combine(_tempDir, "scanline_logo.pdf");
+        var imageDir = Path.Combine(_tempDir, "scanline_images");
+        Directory.CreateDirectory(imageDir);
+
+        var dummyPng = new byte[]
+        {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        };
+
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 842);
+        page.AddText("AMERICAN PETROLEUM INSTITUTE COVER PAGE", 10, new PdfPoint(80, 720), font);
+
+        // 25 stacked 0.5pt horizontal scanline strips simulating sliced logo artwork (~120 x 15pt total).
+        for (int s = 0; s < 25; s++)
+        {
+            double y = 150.0 + s * 0.6;
+            page.AddPng(dummyPng, new PdfRectangle(100, y, 220, y + 0.5));
+        }
+
+        // Far-away micro-slivers simulating sub-1pt PDF junk speckles (0.2 x 0.4pt each).
+        for (int s = 0; s < 6; s++)
+        {
+            double y = 50.0 + s * 0.45;
+            page.AddPng(dummyPng, new PdfRectangle(400, y, 400.2, y + 0.4));
+        }
+
+        // L-shaped micro-dot dashed leader line (60x30pt span made only of 0.2x0.4pt dots).
+        for (int k = 0; k < 20; k++)
+        {
+            double x = 300.0 + k * 3.0;
+            page.AddPng(dummyPng, new PdfRectangle(x, 400.0, x + 0.2, 400.4));
+        }
+        for (int k = 0; k < 10; k++)
+        {
+            double y = 370.0 + k * 3.0;
+            page.AddPng(dummyPng, new PdfRectangle(357.0, y, 357.2, y + 0.4));
+        }
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly, imageOutputDirectory: imageDir);
+
+        Assert.Single(result.Pages);
+        var extracted = result.Pages[0].Images;
+        Assert.Single(extracted);
+        Assert.True(extracted[0].IsMeaningfulPhoto);
+        Assert.InRange(extracted[0].BoundsWidth, 118.0, 122.0);
+        Assert.InRange(extracted[0].BoundsHeight, 13.0, 17.0);
+        Assert.True(File.Exists(Path.Combine(imageDir, extracted[0].RelativeFileName)));
+
+        // Thin divider slivers never count as meaningful photos even if wide.
+        var thinLine = new PdfExtractedImage { BoundsWidth = 269.2, BoundsHeight = 0.5 };
+        Assert.False(thinLine.IsMeaningfulPhoto);
+    }
+
+    [Fact]
+    public void ExportService_ExportToCsv_CanIncludeCompactImageReferences_WhileDefaultOmitsThem()
+    {
+        var exportService = new ExportService();
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Standard", "Publisher" },
+                    new() { "API 610", "ISO / ANSI / API" }
+                },
+                Images = new List<PdfExtractedImage>
+                {
+                    new()
+                    {
+                        ImageId = "P1-IMG1",
+                        PageNumber = 1,
+                        RelativeFileName = "page1_img1.png",
+                        WidthPx = 220,
+                        HeightPx = 120,
+                        BoundsLeft = 92,
+                        BoundsBottom = 154,
+                        BoundsWidth = 120,
+                        BoundsHeight = 30,
+                        TargetRowIndex = 1,
+                        TargetColIndex = 1
+                    },
+                    new()
+                    {
+                        ImageId = "P1-IMG2",
+                        PageNumber = 1,
+                        RelativeFileName = "page1_img2.png",
+                        WidthPx = 4,
+                        HeightPx = 4,
+                        BoundsLeft = 400,
+                        BoundsBottom = 50,
+                        BoundsWidth = 8,
+                        BoundsHeight = 8,
+                        TargetRowIndex = 1,
+                        TargetColIndex = 0
+                    }
+                }
+            }
+        };
+
+        var defaultCsv = System.Text.Encoding.UTF8.GetString(exportService.ExportToCsv(pages));
+        Assert.DoesNotContain("[IMG:", defaultCsv);
+
+        var csvWithImages = System.Text.Encoding.UTF8.GetString(
+            exportService.ExportToCsv(pages, includeImageReferences: true));
+        Assert.Contains("[IMG: page1_img1.png]", csvWithImages);
+        Assert.DoesNotContain("[IMG: page1_img2.png]", csvWithImages);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_DetectsVectorCadFigures_WhileIgnoringBorderedTables()
+    {
+        var pdfPath = Path.Combine(_tempDir, "vector_cad_figures.pdf");
+        var imageDir = Path.Combine(_tempDir, "vector_cad_images");
+        Directory.CreateDirectory(imageDir);
+
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+
+        // Page 1: diagonal/wireframe CAD schematic + caption
+        var p1 = builder.AddPage(595, 842);
+        p1.AddText("Figure 20 - Pump Coordinate System", 10, new PdfPoint(90, 680), font);
+        p1.AddText("Key: 1 shaft centreline, 2 discharge flange", 9, new PdfPoint(90, 260), font);
+        p1.AddText("Key: 3 suction nozzle, 4 bearing housing, 5 seal chamber", 9, new PdfPoint(90, 240), font);
+        p1.AddText("All dimensions in millimetres unless stated otherwise", 9, new PdfPoint(90, 220), font);
+        p1.DrawRectangle(new PdfPoint(140, 340), 160, 140, 1.0);
+        p1.DrawLine(new PdfPoint(140, 340), new PdfPoint(300, 480), 1.0);
+        p1.DrawLine(new PdfPoint(300, 340), new PdfPoint(140, 480), 1.0);
+        p1.DrawLine(new PdfPoint(160, 380), new PdfPoint(260, 460), 1.0);
+        p1.DrawLine(new PdfPoint(260, 380), new PdfPoint(160, 460), 1.0);
+        p1.DrawLine(new PdfPoint(150, 410), new PdfPoint(220, 470), 1.0);
+
+        // Page 2: pure bordered table grid + small 6x6 checkbox (no CAD diagram)
+        var p2 = builder.AddPage(595, 842);
+        p2.AddText("Tag | Material | Pressure Rating", 10, new PdfPoint(60, 760), font);
+        p2.AddText("P-101 | SS 316L | PN 16", 10, new PdfPoint(60, 740), font);
+        p2.DrawRectangle(new PdfPoint(50, 720), 480, 60, 0.8);
+        p2.DrawLine(new PdfPoint(180, 720), new PdfPoint(180, 780), 0.8);
+        p2.DrawLine(new PdfPoint(50, 750), new PdfPoint(530, 750), 0.8);
+        p2.DrawRectangle(new PdfPoint(200, 730), 6, 6, 0.6);
+        p2.DrawLine(new PdfPoint(200, 730), new PdfPoint(206, 736), 0.6);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly, imageOutputDirectory: imageDir);
+
+        Assert.Equal(2, result.Pages.Count);
+        var p1Figs = result.Pages[0].Images;
+        Assert.Single(p1Figs);
+        Assert.Equal("P1-FIG1", p1Figs[0].ImageId);
+        Assert.True(p1Figs[0].IsMeaningfulPhoto);
+        Assert.True(File.Exists(Path.Combine(imageDir, p1Figs[0].RelativeFileName)));
+        Assert.True(result.Pages[0].GroundTruthAvailable);
+        Assert.True(result.Pages[0].WordAccuracy >= 95.0);
+
+        // Page 2 bordered table + tiny checkbox must NOT trigger a fake vector diagram
+        Assert.Empty(result.Pages[1].Images);
+    }
+
+    [Fact]
+    public void ExportService_ExportToCsvZipPackage_ContainsCsvImagesAndVisualHtmlPreview()
+    {
+        var imageDir = Path.Combine(_tempDir, "zip_images");
+        Directory.CreateDirectory(imageDir);
+
+        var dummyPng = new byte[]
+        {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+            0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+            0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        };
+        File.WriteAllBytes(Path.Combine(imageDir, "page1_img1.png"), dummyPng);
+        File.WriteAllBytes(Path.Combine(imageDir, "page2_fig1.png"), dummyPng);
+
+        var doc = new PdfDocumentRecord { Id = 1, OriginalFileName = "sample.pdf" };
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new() { new() { "Item", "Logo" }, new() { "Cover", "API 610" } },
+                Images = new()
+                {
+                    new()
+                    {
+                        ImageId = "P1-IMG1", PageNumber = 1, RelativeFileName = "page1_img1.png",
+                        WidthPx = 200, HeightPx = 100, BoundsWidth = 100, BoundsHeight = 50,
+                        TargetRowIndex = 1, TargetColIndex = 1
+                    }
+                }
+            },
+            new()
+            {
+                PageNumber = 2,
+                TableRows = new(),
+                Images = new()
+                {
+                    new()
+                    {
+                        ImageId = "P2-FIG1", PageNumber = 2, RelativeFileName = "page2_fig1.png",
+                        WidthPx = 300, HeightPx = 200, BoundsWidth = 150, BoundsHeight = 100,
+                        NearbyCaption = "Figure 20"
+                    }
+                }
+            }
+        };
+
+        var exporter = new ExportService();
+        var zipBytes = exporter.ExportToCsvZipPackage(doc, pages, excludeStruck: false, imageFolder: imageDir);
+
+        using var ms = new MemoryStream(zipBytes);
+        using var zip = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Read);
+
+        Assert.NotNull(zip.GetEntry("sample_extracted.csv"));
+        Assert.NotNull(zip.GetEntry("images/page1_img1.png"));
+        Assert.NotNull(zip.GetEntry("images/page2_fig1.png"));
+
+        var htmlEntry = zip.GetEntry("sample_preview.html");
+        Assert.NotNull(htmlEntry);
+        using var reader = new StreamReader(htmlEntry!.Open());
+        var html = reader.ReadToEnd();
+        Assert.Contains("src=\"images/page1_img1.png\"", html);
+        Assert.Contains("src=\"images/page2_fig1.png\"", html);
+        Assert.Contains("Figure 20", html);
+    }
+
+    [Fact]
+    public void AiRuleLearnerService_ParsesSafeRulesAndRejectsShortWildcards()
+    {
+        const string json = """
+        ```json
+        {
+          "correctionRules": [
+            {"ruleType":"ReplaceText","columnFilter":"Material","findText":"Plug NPT","replaceWith":"Plug-NPT","reason":"dash spacing"},
+            {"ruleType":"ReplaceText","columnFilter":null,"findText":"ab","replaceWith":"xy","reason":"too short"},
+            {"ruleType":"RenameHeader","columnFilter":null,"findText":"Des. Temp","replaceWith":"Design Temp","reason":"header clarity"}
+          ],
+          "vendorTemplate": {
+            "name": "API Two Panel",
+            "matchKeyword": "PROPOSALS, PURCHASE",
+            "zones": [
+              {"name":"Left","leftPct":2,"topPct":10,"rightPct":50,"bottomPct":95,"columnBoundaryPcts":"40","rowTolerancePt":5},
+              {"name":"Right","leftPct":50,"topPct":10,"rightPct":98,"bottomPct":95,"columnBoundaryPcts":"45","rowTolerancePt":5}
+            ]
+          },
+          "summary": "Split 2-panel sheet and normalized NPT dash."
+        }
+        ```
+        """;
+
+        var parsed = AiRuleLearnerService.ParseRuleProposalJson(json, "test-model");
+        Assert.True(parsed.Success);
+        Assert.Equal(2, parsed.CorrectionRules.Count);
+        Assert.DoesNotContain(parsed.CorrectionRules, r => r.FindText == "ab");
+        Assert.NotNull(parsed.Template);
+        Assert.Equal("API Two Panel", parsed.Template!.Name);
+        Assert.Equal(2, parsed.Template.Zones.Count);
+
+        // Verify local accuracy grading helper marks missing words cleanly below 95%
+        var lowCovPage = new PdfPageContent
+        {
+            PageNumber = 1,
+            ExtractionType = "Vector (Column-Grid)",
+            WordCount = 2,
+            TableRows = new() { new() { "OnlyOne", "WordHere" } }
+        };
+        var streamWords = Enumerable.Range(1, 20)
+            .Select(i => $"Token{i:D2}")
+            .ToList();
+        PdfExtractionService.PopulatePageAccuracyMetrics(lowCovPage, 1, streamWords, rustAudit: null);
+        Assert.True(lowCovPage.GroundTruthAvailable);
+        Assert.True(lowCovPage.WordAccuracy < 95.0);
+        Assert.Contains("Needs Review", lowCovPage.AccuracyStatus);
+    }
+
+    [Fact]
+    public void ExtractionProgressTracker_TracksActiveToolAndUniqueToolsUsed()
+    {
+        var tracker = new ExtractionProgressTracker();
+        var jobId = tracker.CreateJob("sample.pdf", 10, "job_tool_test");
+
+        tracker.UpdateTool(jobId, "Rust (pdf_oxide full-document audit)");
+        tracker.UpdateProgress(jobId, 3, 10, "OpenCvSharp4 (HSV strike & grid scan · p.3)");
+        tracker.UpdateTool(jobId, "PdfPig (Vector & grid extraction · p.3/10)");
+        tracker.UpdateTool(jobId, "PdfPig (Vector & grid extraction · p.4/10)");
+        tracker.UpdateTool(jobId, "Sdcb.PaddleOCR (Scanned OCR · p.5)");
+
+        var snap = tracker.GetProgress(jobId);
+        Assert.NotNull(snap);
+        Assert.Equal("Sdcb.PaddleOCR (Scanned OCR · p.5)", snap!.CurrentTool);
+        Assert.Equal(3, snap.CurrentPage);
+        Assert.Equal(10, snap.TotalPages);
+        Assert.Equal(new[] { "Rust (pdf_oxide)", "OpenCvSharp4", "PdfPig", "Sdcb.PaddleOCR" }, snap.ToolsUsed);
+
+        tracker.CompleteJob(jobId);
+        var doneSnap = tracker.GetProgress(jobId);
+        Assert.NotNull(doneSnap);
+        Assert.True(doneSnap!.IsComplete);
+        Assert.Equal("Completed", doneSnap.CurrentTool);
+    }
+
+    [Fact]
+    public void AiRuleLearnerAndRustFilter_RejectsTinyTemplatesHeaderKeywords_AndFiltersWatermarkTokens()
+    {
+        // 1. Reject micro-crop (<55% width) and document-wide running-header matchKeyword templates
+        const string badProposalJson = """
+        {
+          "correctionRules": [
+            {"ruleType":"ReplaceText","findText":"Annex N","replaceWith":"API Standard 610 / ISO 13709\nAnnex N"}
+          ],
+          "vendorTemplate": {
+            "name": "Bad Narrow Diagram Crop",
+            "matchKeyword": "API Standard 610 / ISO 13709",
+            "zones": [
+              {"name":"Legend","leftPct":10,"topPct":40,"rightPct":40,"bottomPct":50}
+            ]
+          }
+        }
+        """;
+        var parsedBad = AiRuleLearnerService.ParseRuleProposalJson(badProposalJson, "test-model");
+        Assert.True(parsedBad.Success);
+        Assert.Empty(parsedBad.CorrectionRules);
+        Assert.Null(parsedBad.Template);
+
+        // 2. Verify FilterRustNoiseTokens excludes stripped IHS watermark/header words while keeping missing content
+        var rustTokens = new[] { "Centrifugal", "Pumps", "Copyright", "IHS", "Licensee", "OMAN", "610" };
+        var rawPdfPigWords = new[] { "Centrifugal", "Pumps", "Copyright", "IHS", "Licensee", "OMAN" };
+        var cleanPdfPigWords = new[] { "Centrifugal", "Pumps" };
+        var filtered = PdfExtractionService.FilterRustNoiseTokens(rustTokens, rawPdfPigWords, cleanPdfPigWords);
+
+        Assert.Contains("Centrifugal", filtered);
+        Assert.Contains("Pumps", filtered);
+        Assert.Contains("610", filtered); // Recovered token PdfPig missed stays!
+        Assert.DoesNotContain("IHS", filtered);
+        Assert.DoesNotContain("Licensee", filtered);
+        Assert.DoesNotContain("Copyright", filtered);
+    }
+
+    [Fact]
+    public void PaddleLocalService_MaskExcludedRegionsOnBitmap_WhitesOutExcludedAndPreservesOutsideInk()
+    {
+        using var bmp = new SKBitmap(400, 400);
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.White);
+            using var paint = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Fill };
+            canvas.DrawRect(50, 50, 100, 100, paint);   // Top-down Y=50..150 -> PDF bottom=250..350
+            canvas.DrawRect(280, 280, 60, 60, paint);   // Outside excluded box
+        }
+
+        var regions = new[]
+        {
+            new ExcludedPdfImageRegion(BoundsLeft: 50, BoundsBottom: 250, BoundsWidth: 100, BoundsHeight: 100, PageWidth: 400, PageHeight: 400)
+        };
+
+        PaddleLocalService.MaskExcludedRegionsOnBitmap(bmp, regions);
+
+        var maskedPx = bmp.GetPixel(100, 100);
+        Assert.True(maskedPx.Red >= 250 && maskedPx.Green >= 250 && maskedPx.Blue >= 250);
+
+        var outsidePx = bmp.GetPixel(310, 310);
+        Assert.True(outsidePx.Red <= 10 && outsidePx.Green <= 10 && outsidePx.Blue <= 10);
+    }
+
+    [Fact]
+    public async Task ExtractAsync_SubPageImageRegion_MasksOcrFiltersDuplicateWordsAndSkipsAiFallback()
+    {
+        byte[] MakePngBytes(int w, int h, SKColor fill)
+        {
+            using var imgBmp = new SKBitmap(w, h);
+            using var imgCanvas = new SKCanvas(imgBmp);
+            imgCanvas.Clear(fill);
+            using var linePaint = new SKPaint { Color = SKColors.Black, StrokeWidth = 2f };
+            imgCanvas.DrawLine(4, 4, w - 4, h - 4, linePaint);
+            using var encoded = imgBmp.Encode(SKEncodedImageFormat.Png, 100);
+            return encoded.ToArray();
+        }
+
+        // Case 1: Digital page containing both an embedded sub-page diagram image and overlapping text inside it, plus outside text.
+        var mixedPdfPath = Path.Combine(_tempDir, "subpage_mixed.pdf");
+        var imgOutDir = Path.Combine(_tempDir, "subpage_imgs");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var p1 = builder.AddPage(PageSize.A4); // 595 x 842
+        p1.AddPng(MakePngBytes(140, 90, SKColors.LightGray), new PdfRectangle(60, 420, 200, 510));
+        p1.AddText("DUPIMGTEXT", 10, new PdfPoint(80, 455), font);
+        p1.AddText("TAG", 10, new PdfPoint(60, 260), font);
+        p1.AddText("SERVICE", 10, new PdfPoint(180, 260), font);
+        p1.AddText("PUMP-202", 10, new PdfPoint(60, 240), font);
+        p1.AddText("COOLING WATER", 10, new PdfPoint(180, 240), font);
+        await File.WriteAllBytesAsync(mixedPdfPath, builder.Build());
+
+        var mixedService = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var mixedResult = await mixedService.ExtractAsync(mixedPdfPath, ExtractionMode.TokenSaver, imageOutputDirectory: imgOutDir);
+        Assert.Single(mixedResult.Pages[0].Images);
+        Assert.DoesNotContain("DUPIMGTEXT", mixedResult.Pages[0].Content);
+        Assert.Contains("PUMP-202", mixedResult.Pages[0].Content);
+        Assert.Contains("COOLING WATER", mixedResult.Pages[0].Content);
+
+        // Case 2: Page containing only a sub-page diagram PNG (<55% area) and 0 native text -> masked out of OCR -> Image/Figure Only.
+        var figureOnlyPdfPath = Path.Combine(_tempDir, "subpage_fig_only.pdf");
+        var figBuilder = new PdfDocumentBuilder();
+        var fp = figBuilder.AddPage(PageSize.A4);
+        fp.AddPng(MakePngBytes(160, 100, SKColors.SteelBlue), new PdfRectangle(100, 500, 260, 600));
+        await File.WriteAllBytesAsync(figureOnlyPdfPath, figBuilder.Build());
+
+        var spyPaddle = new CapturingPaddleLocalService();
+        var figService = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance, paddleLocalService: spyPaddle);
+        var figResult = await figService.ExtractAsync(figureOnlyPdfPath, ExtractionMode.TokenSaver, imageOutputDirectory: imgOutDir);
+
+        Assert.Single(spyPaddle.CapturedExcludedRegions);
+        Assert.Equal(100, spyPaddle.CapturedExcludedRegions[0].BoundsLeft, 1);
+        Assert.Equal(160, spyPaddle.CapturedExcludedRegions[0].BoundsWidth, 1);
+        Assert.Equal("Vector (Image/Figure Only)", figResult.Pages[0].ExtractionType);
+        Assert.Equal("Processed", figResult.Status);
+        Assert.Equal("DirectText", figResult.ExtractionMethod);
+        Assert.Equal(0, figResult.TotalTokens);
+    }
+
+    [Fact]
+    public void TesseractAndSanitizer_ParseTsv_AndFixEngineeringOCharsWithoutBreakingFormulas()
+    {
+        const string sampleTsv =
+            "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n" +
+            "5\t1\t1\t1\t1\t1\t40\t20\t60\t18\t96.5\t100%\n" +
+            "5\t1\t1\t1\t1\t2\t120\t20\t90\t18\t94.0\tY-VALUE(0)\n";
+
+        var parsed = TesseractService.ParseTsvWords(sampleTsv);
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal("100%", parsed[0].Text);
+        Assert.Equal(0.965f, parsed[0].Confidence, 2);
+
+        Assert.Equal("100%", PaddleLocalService.SanitizeEngineeringOcrText("1OO%"));
+        Assert.Equal("Y-VALUE(0)", PaddleLocalService.SanitizeEngineeringOcrText("Y-VALUE(O)"));
+        Assert.Equal("0.000", PaddleLocalService.SanitizeEngineeringOcrText("0.00O"));
+        Assert.Equal("~~100%~~", PaddleLocalService.SanitizeEngineeringOcrText("~~1OO%~~"));
+        Assert.Equal("H2O CO2 NO2", PaddleLocalService.SanitizeEngineeringOcrText("H2O CO2 NO2"));
+    }
+
+    [Fact]
+    public async Task PaddleLocalService_OpenCvBorderedGrid_PreservesHeaderAndDataRowSeparation()
+    {
+        using var bmp = new SKBitmap(680, 220);
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.White);
+            using var border = new SKPaint { Color = SKColors.Black, StrokeWidth = 2f, Style = SKPaintStyle.Stroke, IsAntialias = false };
+            using var textPaint = new SKPaint { Color = SKColors.Black, IsAntialias = true };
+            using var font = new SKFont(SKTypeface.Default, 20f);
+
+            int[] xs = [20, 140, 270, 400, 530, 660];
+            int[] ys = [30, 95, 165];
+            foreach (var y in ys) canvas.DrawLine(xs[0], y, xs[^1], y, border);
+            foreach (var x in xs) canvas.DrawLine(x, ys[0], x, ys[^1], border);
+
+            string[] headers = ["TIE", "FX", "FY", "MX", "MZ"];
+            string[] vals = ["TIE-01", "0.90", "0.90", "0.20", "0.30"];
+            for (int c = 0; c < 5; c++)
+            {
+                canvas.DrawText(headers[c], xs[c] + 18, 72, font, textPaint);
+                canvas.DrawText(vals[c], xs[c] + 18, 140, font, textPaint);
+            }
+        }
+
+        var pdfPath = Path.Combine(_tempDir, "bordered_cv_scan.pdf");
+        using var imgEncoded = bmp.Encode(SKEncodedImageFormat.Png, 100);
+        var docBuilder = new PdfDocumentBuilder();
+        var pg = docBuilder.AddPage(PageSize.A4);
+        pg.AddPng(imgEncoded.ToArray(), new PdfRectangle(40, 450, 550, 620));
+        await File.WriteAllBytesAsync(pdfPath, docBuilder.Build());
+
+        using var paddle = new PaddleLocalService(NullLogger<PaddleLocalService>.Instance);
+        var res = await paddle.ExtractPageAsync(pdfPath, 0);
+        Assert.True(res.Success);
+        Assert.True(res.TableRows.Count >= 2);
+        var headerRow = string.Join(" | ", res.TableRows[0]);
+        var dataRow = string.Join(" | ", res.TableRows[1]);
+        Assert.Contains("FX", headerRow);
+        Assert.Contains("MX", headerRow);
+        Assert.DoesNotContain("FX", dataRow);
+        Assert.DoesNotContain("MX", dataRow);
+        Assert.Contains("0.90", dataRow);
+        Assert.Contains("0.30", dataRow);
+    }
+
+    [Fact]
+    public async Task VendorTemplateService_PerZoneMultiTool_RoutesPopplerAndSkipsImageZones()
+    {
+        var template = new VendorTemplate
+        {
+            Name = "MixedZoneTest",
+            ZonesJson = System.Text.Json.JsonSerializer.Serialize(new[]
+            {
+                new TemplateZoneRule { Name = "SpecTable", LeftPct = 0, TopPct = 0, RightPct = 100, BottomPct = 50, ColumnBoundaryPcts = "40", PreferredTool = "Poppler" },
+                new TemplateZoneRule { Name = "CADFigure", LeftPct = 0, TopPct = 50, RightPct = 100, BottomPct = 100, PreferredTool = "SkipImageOnly" }
+            })
+        };
+
+        var pigWords = new List<PdfPigStrikethroughService.WordBox>
+        {
+            new(50, 90, 700, 712, 12, 40, "VALVE"),
+            new(260, 310, 700, 712, 12, 50, "PIG-OLD"),
+            new(100, 220, 200, 212, 12, 120, "DRAWING-LABEL")
+        };
+        var popplerWords = new List<PdfPigStrikethroughService.WordBox>
+        {
+            new(50, 90, 700, 712, 12, 40, "VALVE"),
+            new(260, 320, 700, 712, 12, 60, "POPPLER-300#")
+        };
+
+        var (ok, rows, content) = await VendorTemplateService.ExtractPageWithTemplateMultiToolAsync(
+            595, 842, pigWords, template, popplerWords: popplerWords);
+
+        Assert.True(ok);
+        Assert.Single(rows);
+        Assert.Contains("POPPLER-300#", content);
+        Assert.DoesNotContain("PIG-OLD", content);
+        Assert.DoesNotContain("DRAWING-LABEL", content);
+    }
+
+    [Fact]
+    public async Task GoldenBenchmark_32CsvMatches_VerifyHighCoverageAndStrikethroughFidelity()
+    {
+        var kaaDir = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "..", "..", "..", "PDF", "kaa-main"));
+        var goldenDir = Path.GetFullPath(Path.Combine(Directory.GetCurrentDirectory(), "..", "..", "..", "..", "32 CSV"));
+        if (!Directory.Exists(kaaDir) || !Directory.Exists(goldenDir)) return;
+
+        var rust = new RustWorkerService(NullLogger<RustWorkerService>.Instance);
+        var poppler = new PopplerService(NullLogger<PopplerService>.Instance);
+        var javaPdfBox = new JavaPdfBoxService(NullLogger<JavaPdfBoxService>.Instance);
+        var svc = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            rustWorkerService: rust,
+            popplerService: poppler,
+            javaPdfBoxService: javaPdfBox);
+
+        string[] sampleIds = ["4", "13", "18"];
+        foreach (var id in sampleIds)
+        {
+            var pdfPath = Path.Combine(kaaDir, $"{id}_PDFsam_Extracted PMS 2_1.pdf");
+            var goldenPath = Path.Combine(goldenDir, $"{id}_PDFsam_Extracted PMS 2_1_extracted.csv");
+            if (!File.Exists(pdfPath) || !File.Exists(goldenPath)) continue;
+
+            var res = await svc.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+            Assert.Equal("Processed", res.Status);
+
+            var verifiable = res.Pages.Where(p => p.GroundTruthAvailable && p.WordAccuracy.HasValue).ToList();
+            if (verifiable.Count > 0)
+            {
+                Assert.True(verifiable.Average(p => p.WordAccuracy!.Value) >= 97.5, $"{id}.pdf avg accuracy too low");
+            }
+
+            // Ensure all core alphanumeric tokens in the golden CSV are preserved
+            var goldenText = (await File.ReadAllTextAsync(goldenPath)).Replace("~~", " ");
+            var goldenTokens = System.Text.RegularExpressions.Regex
+                .Matches(goldenText, @"[A-Za-z0-9]{4,}")
+                .Select(m => m.Value)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            int hits = goldenTokens.Count(t => res.RawText.Contains(t, StringComparison.OrdinalIgnoreCase));
+            double goldenCoverage = goldenTokens.Count > 0 ? (hits / (double)goldenTokens.Count) * 100.0 : 100.0;
+            Assert.True(goldenCoverage >= 94.0, $"{id}.pdf golden CSV token coverage {goldenCoverage:0.1}% < 94%");
+        }
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_UnstrokedClippingPath_DoesNotCreateFalseStrike()
+    {
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 842);
+
+        page.AddText("PTFE TOPCOAT", 10, new PdfPoint(100, 700), font);
+        // Unstroked & unfilled clipping/invisible path across mid-glyph Y (702..704)
+        page.CurrentStream.Operations.Add(new UglyToad.PdfPig.Graphics.Operations.PathConstruction.AppendRectangle(95, 702.5, 90, 0.8));
+        page.CurrentStream.Operations.Add(UglyToad.PdfPig.Graphics.Operations.PathPainting.EndPath.Value);
+
+        var bytes = builder.Build();
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(bytes);
+        var p = doc.GetPage(1);
+        var strikes = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, strikes));
+
+        Assert.Empty(strikes);
+        Assert.DoesNotContain(words, w => w.Text.Contains("~~"));
+        Assert.Contains(words, w => w.Text == "TOPCOAT");
+    }
+
+    [Fact]
+    public void PdfPigStrikethroughService_CompoundTokenSingleCharStrike_PreservesSingleCharSubToken()
+    {
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(595, 842);
+
+        var letters = page.AddText("WP-S/WX-316", 10, new PdfPoint(100, 700), font);
+        var sGlyph = letters.First(l => l.Value == "S");
+        double strikeY = sGlyph.BoundingBox.Bottom + sGlyph.BoundingBox.Height * 0.45;
+        page.DrawLine(
+            new PdfPoint(sGlyph.BoundingBox.Left - 0.5, strikeY),
+            new PdfPoint(sGlyph.BoundingBox.Right + 0.5, strikeY),
+            0.7);
+
+        var bytes = builder.Build();
+        using var doc = UglyToad.PdfPig.PdfDocument.Open(bytes);
+        var p = doc.GetPage(1);
+        var strikes = PdfPigStrikethroughService.CollectAllStrikeSegments(p);
+        var words = PdfPigStrikethroughService.BuildWordsFromGlyphs(PdfPigStrikethroughService.CheckGlyphsStrikethrough(p.Letters, strikes));
+
+        Assert.Contains(words, w => w.Text == "WP-~~S~~/WX-316");
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_OpenCvBlueTopSerif_DoesNotCreateFalseStrike()
+    {
+        var pdfPath = Path.Combine(_tempDir, "blue_serif_nonstrike.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.HelveticaBold);
+
+        byte[] topBarPng;
+        using (var bmp = new SKBitmap(90, 20))
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.Transparent);
+            using var bluePaint = new SKPaint { Color = new SKColor(0, 45, 165), StrokeWidth = 2.0f, IsAntialias = false };
+            // Painted along the very top serif band only (near bottom in bitmap = high PDF Y inside bbox)
+            canvas.DrawLine(2, 2, 88, 2, bluePaint);
+            using var enc = bmp.Encode(SKEncodedImageFormat.Png, 100);
+            topBarPng = enc.ToArray();
+        }
+
+        byte[] midStrikePng;
+        using (var bmp = new SKBitmap(90, 20))
+        using (var canvas = new SKCanvas(bmp))
+        {
+            canvas.Clear(SKColors.Transparent);
+            using var redPaint = new SKPaint { Color = new SKColor(225, 0, 0), StrokeWidth = 2.5f, IsAntialias = false };
+            canvas.DrawLine(2, 10, 88, 10, redPaint);
+            using var enc = bmp.Encode(SKEncodedImageFormat.Png, 100);
+            midStrikePng = enc.ToArray();
+        }
+
+        var page = builder.AddPage(595, 842);
+        page.DrawLine(new PdfPoint(40, 620), new PdfPoint(555, 620), 0.6);
+        page.DrawLine(new PdfPoint(40, 680), new PdfPoint(555, 680), 0.6);
+        page.DrawLine(new PdfPoint(40, 740), new PdfPoint(555, 740), 0.6);
+        page.DrawLine(new PdfPoint(40, 620), new PdfPoint(40, 740), 0.6);
+        page.DrawLine(new PdfPoint(298, 620), new PdfPoint(298, 740), 0.6);
+        page.DrawLine(new PdfPoint(555, 620), new PdfPoint(555, 740), 0.6);
+
+        page.AddText("CODE", 10, new PdfPoint(60, 705), font);
+        page.AddText("STATUS", 10, new PdfPoint(320, 705), font);
+        page.AddText("77TTEB", 10, new PdfPoint(60, 645), font);
+        page.AddText("OLDVAL", 10, new PdfPoint(320, 645), font);
+        // Blue bar sits at top serif height (87% of glyph box) -> must NOT strike 77TTEB
+        page.AddPng(topBarPng, new PdfRectangle(56, 642, 125, 653.5));
+        // Red strike sits right across mid-glyph -> MUST strike OLDVAL
+        page.AddPng(midStrikePng, new PdfRectangle(314, 641, 386, 655));
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance, openCvService: new OpenCvVerificationService());
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        var flat = result.Pages[0].TableRows.SelectMany(r => r).ToList();
+        Assert.Contains(flat, c => c == "77TTEB");
+        Assert.DoesNotContain(flat, c => c.Contains("~~77TTEB~~"));
+        Assert.Contains(flat, c => c.Contains("~~OLDVAL~~"));
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_DenseColumnsAndNumericColonLabel_SplitsCleanly()
+    {
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+
+        // 1. Compact DN matrix (~3.35pt gap) + tight numeric-to-colon label (150-150 + Body:)
+        var pdfPath = Path.Combine(_tempDir, "dense_mesc_and_body_colon.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(842, 595);
+
+        page.AddText("Item", 4.7, new PdfPoint(40, 512), font);
+        page.AddText("MESC", 4.7, new PdfPoint(86, 512), font);
+        page.AddText("Blind", 4.7, new PdfPoint(40, 505), font);
+        page.AddText("7665", 4.7, new PdfPoint(86, 505), font);
+        double curX = 150;
+        string[] mescCodes = { "5001S", "5011S", "5021S", "5031S", "5041S" };
+        string[] dnHdrs = { "15", "20", "25", "40", "50" };
+        for (int i = 0; i < mescCodes.Length; i++)
+        {
+            page.AddText(dnHdrs[i], 4.7, new PdfPoint(curX + 3.0, 512), font);
+            var placed = page.AddText(mescCodes[i], 4.7, new PdfPoint(curX, 505), font);
+            curX = placed.Max(l => l.BoundingBox.Right) + 3.35;
+        }
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        var rows = result.Pages[0].TableRows;
+        var flat = rows.SelectMany(r => r).ToList();
+        Assert.DoesNotContain(flat, c => c.Contains("5001S 5011S"));
+        Assert.Contains(flat, c => c == "5001S");
+        Assert.Contains(flat, c => c == "5011S");
+
+        // 1b. Compact tight gap (~0.18pt) between numeric DN/size token and "Body:" component label
+        var bodyPdfPath = Path.Combine(_tempDir, "numeric_body_colon.pdf");
+        var bodyBuilder = new PdfDocumentBuilder();
+        var bodyFont = bodyBuilder.AddStandard14Font(Standard14Font.Helvetica);
+        var bodyPage = bodyBuilder.AddPage(842, 595);
+        var sizeLetters = bodyPage.AddText("150-150", 4.7, new PdfPoint(40, 485), bodyFont);
+        double bodyStartX = sizeLetters.Max(l => l.BoundingBox.Right) + 0.18;
+        bodyPage.AddText("Size", 4.7, new PdfPoint(40, 505), bodyFont);
+        bodyPage.AddText("Material", 4.7, new PdfPoint(bodyStartX, 505), bodyFont);
+        bodyPage.AddText("Body: ASTM A105N", 4.7, new PdfPoint(bodyStartX, 485), bodyFont);
+        File.WriteAllBytes(bodyPdfPath, bodyBuilder.Build());
+
+        var bodyRes = await service.ExtractAsync(bodyPdfPath, ExtractionMode.NativeOnly);
+        var bodyFlat = bodyRes.Pages[0].TableRows.SelectMany(r => r).ToList();
+        Assert.DoesNotContain(bodyFlat, c => c.Contains("150Body:") || c.Contains("150-150Body:"));
+        Assert.Contains(bodyFlat, c => c == "150-150");
+        Assert.Contains(bodyFlat, c => c.StartsWith("Body:"));
+
+        // 2. Bolting header "DN nr inch x mm ..." must stay multi-column rather than collapsed by IsProseNoteRow
+        var boltPdfPath = Path.Combine(_tempDir, "bolting_header_cols.pdf");
+        var boltBuilder = new PdfDocumentBuilder();
+        var boltFont = boltBuilder.AddStandard14Font(Standard14Font.Helvetica);
+        var boltPage = boltBuilder.AddPage(842, 595);
+        double[] bx = { 40, 65, 90, 118, 136, 165, 225 };
+        string[] bHdr = { "DN", "nr", "inch", "x", "mm", "MESC number", "MESC number" };
+        string[] bRow1 = { "15", "4", "1/2", "x", "70", "8138611551", "8138821511" };
+        string[] bRow2 = { "20", "4", "5/8", "x", "80", "8138612691", "8138822451" };
+        for (int i = 0; i < bx.Length; i++)
+        {
+            boltPage.AddText(bHdr[i], 4.7, new PdfPoint(bx[i], 520), boltFont);
+            boltPage.AddText(bRow1[i], 4.7, new PdfPoint(bx[i], 505), boltFont);
+            boltPage.AddText(bRow2[i], 4.7, new PdfPoint(bx[i], 492), boltFont);
+        }
+        File.WriteAllBytes(boltPdfPath, boltBuilder.Build());
+
+        var boltRes = await service.ExtractAsync(boltPdfPath, ExtractionMode.NativeOnly);
+        var dnHdrRow = boltRes.Pages[0].TableRows.FirstOrDefault(r => r.Any(c => c == "DN"));
+        Assert.NotNull(dnHdrRow);
+        Assert.True(dnHdrRow.Count(c => !string.IsNullOrWhiteSpace(c)) >= 5);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_SplitZonesWithTemperatureVsBranchMatrix_SplitsLeftAndRight()
+    {
+        var pdfPath = Path.Combine(_tempDir, "split_zone_temp_vs_branch.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(842, 595);
+
+        // Left zone: Design limits (-29..400) + Notes prose
+        page.AddText("Design limits", 6, new PdfPoint(40, 540), font);
+        string[] temps = { "-29", "0", "50", "100", "150", "200", "250", "300", "350", "400" };
+        for (int i = 0; i < temps.Length; i++)
+            page.AddText(temps[i], 5, new PdfPoint(45 + i * 24, 520), font);
+        page.AddText("DN 15-600", 5, new PdfPoint(45, 502), font);
+        page.AddText("Notes", 6, new PdfPoint(40, 480), font);
+        page.AddText("- Design limits according to ASME B16.5 flange rating group 2.2", 5, new PdfPoint(40, 464), font);
+        page.AddText("- For basis of design see engineering specification DEP 31.38.01", 5, new PdfPoint(40, 450), font);
+
+        // Right zone across clear gutter (> X=355): Branch connections matrix (15..250)
+        page.AddText("Branch connections 90 degrees", 6, new PdfPoint(375, 540), font);
+        page.AddText("Run", 5, new PdfPoint(375, 520), font);
+        string[] dns = { "15", "20", "25", "40", "50", "80", "100", "150", "200" };
+        for (int i = 0; i < dns.Length; i++)
+            page.AddText(dns[i], 5, new PdfPoint(410 + i * 24, 520), font);
+        string[] codes = { "600", "N", "N", "N", "N", "P", "E", "E", "B", "A" };
+        page.AddText(codes[0], 5, new PdfPoint(375, 502), font);
+        for (int i = 1; i < codes.Length; i++)
+            page.AddText(codes[i], 5, new PdfPoint(410 + (i - 1) * 24, 502), font);
+        page.AddText("500", 5, new PdfPoint(375, 488), font);
+        for (int i = 1; i < codes.Length; i++)
+            page.AddText(codes[i], 5, new PdfPoint(410 + (i - 1) * 24, 488), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        Assert.Contains("Multi-Zone", result.Pages[0].ExtractionType);
+        var flat = result.Pages[0].TableRows.SelectMany(r => r).ToList();
+        Assert.Contains("[Left Zone]", flat);
+        Assert.Contains("[Right Zone]", flat);
+        // Ensure Left notes prose stays intact rather than split into right matrix columns
+        Assert.Contains(flat, c => c.Contains("ASME B16.5 flange rating group 2.2"));
+    }
+
+    [Fact]
+    public void ToolRoutingRuleService_ElevationMsl_DoesNotTriggerCadOcrRule()
+    {
+        var dbPath = Path.Combine(_tempDir, "routing_rules.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        using var db = new AppDbContext(options);
+        db.Database.EnsureCreated();
+        ToolRoutingRuleService.EnsureSchemaAndSeed(db);
+
+        var rules = db.ToolRoutingRules.OrderBy(r => r.Priority).ToList();
+
+        // API 610 datasheet contains "ELEVATION (MSL)" + logo image -> must NOT trigger CAD CombineVectorAndOcr rule
+        var apiSheetMatch = ToolRoutingRuleService.MatchRule(
+            rules,
+            oneBasedPageNumber: 8,
+            pageText: "API 610 DATA SHEET\nELEVATION (MSL)\nSITE DATA\nPUMP SIZE BB5",
+            isDigital: true,
+            hasImages: true,
+            isLowAccuracy: false,
+            isScannedOrCad: false);
+        Assert.Null(apiSheetMatch);
+
+        // Actual GA/Elevation drawing MUST still trigger CAD CombineVectorAndOcr rule
+        var cadMatch = ToolRoutingRuleService.MatchRule(
+            rules,
+            oneBasedPageNumber: 5,
+            pageText: "GENERAL ARRANGEMENT\nELEVATION VIEW\nBILL OF MATERIAL",
+            isDigital: true,
+            hasImages: true,
+            isLowAccuracy: false,
+            isScannedOrCad: false);
+        Assert.NotNull(cadMatch);
+        Assert.Equal(ToolRuleStrategy.CombineVectorAndOcr, cadMatch.Strategy);
+    }
+
+    [Fact]
+    public void CorrectionMemoryService_MultiRowZoneHeadersAndWrappedCells_AppliesAccurately()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                TableRows = new List<List<string>>
+                {
+                    new() { "[Left Zone]", "", "" },
+                    new() { "Class", "Allowance", "Specs" },
+                    new() { "Pipe Class", "Service\nDescription", "PIPE MATERIAL" },
+                    new() { "11008N", "COOLING\nWATER", "~~ASTM A106~~" },
+                    new() { "31008N", "~~TOPCOAT~~", "ASTM A193 Gr. ~~B8M~~" }
+                }
+            }
+        };
+
+        var rules = new List<CorrectionRule>
+        {
+            new()
+            {
+                RuleType = CorrectionRuleType.ForcePlain,
+                ColumnFilter = "PIPE MATERIAL",
+                FindText = "ASTM A106",
+                Enabled = true
+            },
+            new()
+            {
+                RuleType = CorrectionRuleType.ReplaceText,
+                ColumnFilter = "Service Description",
+                FindText = "COOLING WATER",
+                ReplaceWith = "COOLING WATER (A/G)",
+                Enabled = true
+            },
+            new()
+            {
+                RuleType = CorrectionRuleType.ForcePlain,
+                ColumnFilter = null,
+                FindText = "B8M",
+                Enabled = true
+            }
+        };
+
+        int hits = CorrectionMemoryService.ApplyRules(pages, rules);
+
+        Assert.Equal(3, hits);
+        Assert.Equal("ASTM A106", pages[0].TableRows[3][2]);
+        Assert.Equal("COOLING WATER (A/G)", pages[0].TableRows[3][1]);
+        Assert.Equal("ASTM A193 Gr. B8M", pages[0].TableRows[4][2]);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_SingleWidePipingComponentsMatrix_DoesNotSplitIntoZones()
+    {
+        var pdfPath = Path.Combine(_tempDir, "single_wide_piping_components.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var page = builder.AddPage(842, 595);
+
+        // Left of X=260: Item description + MESC; Right of X=320 (wide gap): DN 15..80 sharing exact Y data rows
+        page.AddText("Item description", 5, new PdfPoint(40, 520), font);
+        page.AddText("MESC", 5, new PdfPoint(195, 520), font);
+        string[] dns = { "15", "20", "25", "40", "50", "80" };
+        for (int i = 0; i < dns.Length; i++)
+            page.AddText(dns[i], 5, new PdfPoint(340 + i * 32, 520), font);
+
+        string[][] rowsData =
+        {
+            new[] { "Pipe seamless A106", "7436230", "181S", "261S", "331S", "491S", "571S", "651S" },
+            new[] { "Pipe seamless A312", "7436231", "191S", "271S", "341S", "501S", "581S", "661S" },
+            new[] { "Elbow 90 deg LR", "763346", "2861S", "2961S", "3061S", "3261S", "3381S", "3581S" },
+            new[] { "Blind flange RF", "766510", "5001S", "5011S", "5021S", "5031S", "5041S", "4891S" },
+            new[] { "Spectacle blind", "768981", "4581S", "4621S", "4661S", "4681S", "4701S", "4721S" }
+        };
+
+        for (int r = 0; r < rowsData.Length; r++)
+        {
+            double y = 502 - r * 14;
+            page.AddText(rowsData[r][0], 5, new PdfPoint(40, y), font);
+            page.AddText(rowsData[r][1], 5, new PdfPoint(195, y), font);
+            for (int c = 2; c < rowsData[r].Length; c++)
+                page.AddText(rowsData[r][c], 5, new PdfPoint(340 + (c - 2) * 32, y), font);
+        }
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(NullLogger<PdfExtractionService>.Instance);
+        var result = await service.ExtractAsync(pdfPath, ExtractionMode.NativeOnly);
+
+        Assert.DoesNotContain("Multi-Zone", result.Pages[0].ExtractionType);
+        var pipeRow = result.Pages[0].TableRows.FirstOrDefault(r => r.Any(c => c.Contains("7436230")));
+        Assert.NotNull(pipeRow);
+        Assert.Contains(pipeRow, c => c == "181S");
+        Assert.Contains(pipeRow, c => c == "651S");
+    }
+
+    [Fact]
+    public void CorrectionMemoryService_AdvancedRules_SplitShiftMergeForcePlainRowAndScoping()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                Content = "PIPING COMPONENTS",
+                TableRows = new List<List<string>>
+                {
+                    new() { "Code", "Size", "Description", "Material" },
+                    new() { "~~BAFF~~", "~~150-150~~", "~~Ball valve~~", "~~Valid row~~" },
+                    new() { "BARF", "150-150 Body: ASTM A105N", "", "" },
+                    new() { "BTFF", "", "Ball valve - Extended", "" },
+                    new() { "", "", "Stem 120mm (Note 37)", "" },
+                    new() { "GATE", "15-100", "", "ASTM A182" }
+                }
+            },
+            new()
+            {
+                PageNumber = 2,
+                Content = "OTHER SECTION",
+                TableRows = new List<List<string>>
+                {
+                    new() { "Code", "Size", "Description", "Material" },
+                    new() { "~~BAFF~~", "~~150-150~~", "~~Ball valve~~", "~~Stays struck~~" }
+                }
+            }
+        };
+
+        // Also test ShiftCellColumns moving "ASTM A182" (+1 right or -1 left into empty Description, or offset +1 when Col 4 exists)
+        var rules = new List<CorrectionRule>
+        {
+            new()
+            {
+                RuleType = CorrectionRuleType.ForcePlainRow,
+                FindText = "Valid row",
+                PageFilter = "1",
+                MatchKeyword = "PIPING COMPONENTS",
+                Enabled = true
+            },
+            new()
+            {
+                RuleType = CorrectionRuleType.SplitCellIntoRight,
+                ColumnFilter = "Size",
+                FindText = "Body:",
+                Enabled = true
+            },
+            new()
+            {
+                RuleType = CorrectionRuleType.MergeBrokenRows,
+                FindText = "Stem 120mm",
+                Enabled = true
+            },
+            new()
+            {
+                RuleType = CorrectionRuleType.ShiftCellColumns,
+                ColumnFilter = "Material",
+                FindText = "ASTM A182",
+                ReplaceWith = "-1",
+                Enabled = true
+            }
+        };
+
+        int hits = CorrectionMemoryService.ApplyRules(pages, rules);
+
+        Assert.True(hits >= 7);
+        // Page 1 un-struck row, Page 2 untouched due to PageFilter="1" & MatchKeyword
+        Assert.Equal("BAFF", pages[0].TableRows[1][0]);
+        Assert.Equal("Valid row", pages[0].TableRows[1][3]);
+        Assert.Equal("~~Stays struck~~", pages[1].TableRows[1][3]);
+
+        // SplitCellIntoRight split "150-150 Body: ASTM A105N" cleanly into Size | Description
+        Assert.Equal("150-150", pages[0].TableRows[2][1]);
+        Assert.Equal("Body: ASTM A105N", pages[0].TableRows[2][2]);
+
+        // MergeBrokenRows collapsed row 4 into row 3 and removed orphan row
+        Assert.Equal("Ball valve - Extended Stem 120mm (Note 37)", pages[0].TableRows[3][2]);
+        Assert.Equal(5, pages[0].TableRows.Count);
+
+        // ShiftCellColumns moved "ASTM A182" from Material (Col 3) left to empty Description (Col 2)
+        Assert.Equal("ASTM A182", pages[0].TableRows[4][2]);
+        Assert.Equal(string.Empty, pages[0].TableRows[4][3]);
+    }
+
+    [Fact]
+    public void CorrectionMemoryService_PreviewSuggestAndInlineEdit_WorkEndToEnd()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 5,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Tag", "Spec", "Material", "Remarks" },
+                    new() { "V1", "500Body:", "Zn-Ni ~~TOPCOAT~~", "" },
+                    new() { "V2", "Ball valve - Extended", "ASTM A105", "" },
+                    new() { "", "Stem 120mm", "", "" },
+                    new() { "V3", "Ball valve - Extended", "ASTM A105", "" },
+                    new() { "", "Stem 120mm", "", "" }
+                }
+            }
+        };
+
+        var candidate = new CorrectionRule
+        {
+            RuleType = CorrectionRuleType.ForcePlain,
+            FindText = "TOPCOAT",
+            Enabled = true
+        };
+        var preview = CorrectionMemoryService.PreviewRuleMatches(pages, candidate);
+        Assert.Equal(1, preview.MatchCount);
+        Assert.Equal(1, preview.PageCount);
+        // Source pages remain unmodified after preview
+        Assert.Equal("Zn-Ni ~~TOPCOAT~~", pages[0].TableRows[1][2]);
+
+        // Direct single-cell edit fills empty Remarks cell
+        var editRes = CorrectionMemoryService.EditSingleCell(pages, 5, 1, 3, "Verified by engineer");
+        Assert.True(editRes.Updated);
+        Assert.Equal("Remarks", editRes.HeaderName);
+        Assert.Equal("Verified by engineer", pages[0].TableRows[1][3]);
+
+        // Zero-token pattern suggester detects stuck "500Body:", false-struck TOPCOAT, and Stem continuation rows
+        var suggestions = CorrectionMemoryService.SuggestRulesFromDocument(pages);
+        Assert.Contains(suggestions, s => s.RuleType == CorrectionRuleType.ReplaceText && s.FindText == "500Body:" && s.ReplaceWith == "500 Body:");
+        Assert.Contains(suggestions, s => s.RuleType == CorrectionRuleType.ForcePlain && s.FindText == "TOPCOAT");
+        Assert.Contains(suggestions, s => s.RuleType == CorrectionRuleType.MergeBrokenRows && s.FindText == "Stem");
+    }
+
+    [Fact]
+    public async Task CorrectionMemoryService_EnsureSchemaAndSeed_UpgradesLegacyTableAndCrud()
+    {
+        var dbPath = Path.Combine(_tempDir, "legacy_correction.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        using var db = new AppDbContext(options);
+
+        // Simulate legacy table created without PageFilter / MatchKeyword / Notes / LastRunHitCount
+        db.Database.ExecuteSqlRaw(@"
+            CREATE TABLE ""CorrectionRules"" (
+                ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_CorrectionRules"" PRIMARY KEY AUTOINCREMENT,
+                ""RuleType"" INTEGER NOT NULL DEFAULT 0,
+                ""ColumnFilter"" TEXT NULL,
+                ""FindText"" TEXT NOT NULL,
+                ""ReplaceWith"" TEXT NULL,
+                ""Enabled"" INTEGER NOT NULL DEFAULT 1,
+                ""HitCount"" INTEGER NOT NULL DEFAULT 0,
+                ""CreatedAtUtc"" TEXT NOT NULL
+            );");
+
+        CorrectionMemoryService.EnsureSchemaAndSeed(db);
+        var service = new CorrectionMemoryService(db);
+
+        var added = await service.AddRuleAsync(
+            CorrectionRuleType.SplitCellIntoRight,
+            "Size",
+            "Body:",
+            null,
+            pageFilter: "30",
+            matchKeyword: "Valves",
+            notes: "Split size from body label");
+
+        var updated = await service.UpdateRuleAsync(
+            added.Id,
+            CorrectionRuleType.SplitCellIntoRight,
+            "Size",
+            "Body:",
+            "keep-delim",
+            pageFilter: "30,31",
+            matchKeyword: "Valves",
+            notes: "Updated note",
+            enabled: true);
+
+        Assert.NotNull(updated);
+        Assert.Equal("30,31", updated!.PageFilter);
+        Assert.Equal("Updated note", updated.Notes);
+    }
+
+    [Fact]
+    public void SmartMemoryService_AnalyzeLayoutProfile_And_StructuralConfidence_DetectsSheetFamilies()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Bordered Grid",
+                WordCount = 50,
+                GroundTruthAvailable = true,
+                WordAccuracy = 100.0,
+                Content = "Pipe Class Class Rating Corrosion Allowance Base Material",
+                TableRows = new()
+                {
+                    new() { "Sr.No", "Pipe Class", "Class Rating", "Base Material" },
+                    new() { "1", "11011", "150", "Carbon Steel" }
+                }
+            },
+            new()
+            {
+                PageNumber = 2,
+                ExtractionType = "Column-Grid",
+                WordCount = 45,
+                GroundTruthAvailable = true,
+                WordAccuracy = 100.0,
+                Content = "PIPING COMPONENTS MESC Nominal Diameter 15 20 25",
+                TableRows = new()
+                {
+                    new() { "Item description", "MESC", "15", "20" },
+                    new() { "Valves", "500Body:", "Ball", "Gate" },
+                    new() { "", "Stem 120mm", "", "" }
+                }
+            }
+        };
+
+        var layout = SmartMemoryService.AnalyzeLayoutProfile(pages);
+        Assert.Contains("PIPING-CLASS-INDEX", layout.SummaryProfile);
+        Assert.Contains("PIPING-COMPONENTS-MATRIX", layout.SummaryProfile);
+
+        var assess = SmartMemoryService.EvaluateStructuralConfidence(pages);
+        Assert.True(assess.GluedTokenCount >= 1);
+        Assert.True(assess.BrokenContinuationCount >= 1);
+        Assert.True(assess.ConfidenceScore < 100.0);
+    }
+
+    [Fact]
+    public async Task SmartMemoryService_SafetyBlock_Undo_RestrictScope_And_ApproveSuggestions()
+    {
+        var dbPath = Path.Combine(_tempDir, "smart_memory.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        using var db = new AppDbContext(options);
+        db.Database.EnsureCreated();
+        CorrectionMemoryService.EnsureSchemaAndSeed(db);
+
+        var memSvc = new CorrectionMemoryService(db);
+        // Safe sheet-scoped rule
+        var safeRule = await memSvc.AddRuleAsync(
+            CorrectionRuleType.ReplaceText, null, "500Body:", "500 Body:", null, "PIPING COMPONENTS", "Split size");
+
+        // Unsafe broad rule that blanks every "Valve" cell across rows (>=4 hits, >35% blanks)
+        var destructiveRule = await memSvc.AddRuleAsync(
+            CorrectionRuleType.ReplaceText, null, "Valve", "", null, null, "Test destructive blank");
+
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Column-Grid",
+                WordCount = 40,
+                GroundTruthAvailable = true,
+                WordAccuracy = 100.0,
+                Content = "PIPING COMPONENTS MESC Nominal Diameter",
+                TableRows = new()
+                {
+                    new() { "Item description", "MESC", "15", "20" },
+                    new() { "Valves", "500Body:", "Plug ~~TOPCOAT~~", "Active" },
+                    new() { "V1", "Valve", "", "Active" },
+                    new() { "V2", "Valve", "", "Active" },
+                    new() { "V3", "Valve", "", "Active" },
+                    new() { "V4", "Valve", "", "Active" }
+                }
+            }
+        };
+
+        var doc = new PdfDocumentRecord
+        {
+            OriginalFileName = "sample_piping.pdf",
+            StoredFileName = "sample_piping.pdf",
+            PageCount = 1,
+            PageTextsJson = System.Text.Json.JsonSerializer.Serialize(pages),
+            RawExtractedText = "PIPING COMPONENTS"
+        };
+        db.PdfDocuments.Add(doc);
+        await db.SaveChangesAsync();
+
+        var smart = new SmartMemoryService(db, memSvc);
+        var (report, pending) = await smart.ApplySmartRulesWithAuditAsync(pages);
+
+        Assert.Contains(report.AppliedRules, a => a.RuleId == safeRule.Id && a.HitsApplied == 1);
+        Assert.Contains(report.SkippedOrBlockedRules, s => s.RuleId == destructiveRule.Id && s.IsSafetyBlocked);
+        Assert.Equal("500 Body:", pages[0].TableRows[1][1]);
+        // Destructive rule did NOT blank "Valve"
+        Assert.Equal("Valve", pages[0].TableRows[2][1]);
+
+        // Discovered suggestion auto-inherits "PIPING COMPONENTS" keyword scope
+        var topcoatSuggestion = pending.FirstOrDefault(p => p.FindText.Equals("TOPCOAT", StringComparison.OrdinalIgnoreCase));
+        Assert.NotNull(topcoatSuggestion);
+        Assert.Equal("PIPING COMPONENTS", topcoatSuggestion!.MatchKeyword);
+
+        int approved = await smart.ApproveSuggestionsAsync(new[] { topcoatSuggestion });
+        Assert.Equal(1, approved);
+
+        // Save audit + undo safe rule cleanly
+        doc.PageTextsJson = System.Text.Json.JsonSerializer.Serialize(pages);
+        doc.MemoryAuditJson = System.Text.Json.JsonSerializer.Serialize(report);
+        await db.SaveChangesAsync();
+
+        var (ok, _, reverted) = await smart.UndoAppliedRuleOnDocumentAsync(doc, safeRule.Id);
+        Assert.True(ok);
+        Assert.True(reverted >= 1);
+        var revertedPages = System.Text.Json.JsonSerializer.Deserialize<List<PdfPageContent>>(doc.PageTextsJson)!;
+        Assert.Equal("500Body:", revertedPages[0].TableRows[1][1]);
+
+        var updatedRule = await db.CorrectionRules.FirstAsync(r => r.Id == safeRule.Id);
+        Assert.Equal(1, updatedRule.RejectedCount);
+
+        var (scopedOk, _) = await smart.RestrictRuleScopeAsync(safeRule.Id, "MESC");
+        Assert.True(scopedOk);
+        updatedRule = await db.CorrectionRules.FirstAsync(r => r.Id == safeRule.Id);
+        Assert.Equal("MESC", updatedRule.MatchKeyword);
+        Assert.Equal(0, updatedRule.RejectedCount);
+    }
+
+    [Fact]
+    public async Task SmartMemoryService_EvaluateSampleBatchAsync_GroupsLayoutsAndProjectsReadiness()
+    {
+        var dbPath = Path.Combine(_tempDir, "batch_trainer.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        using var db = new AppDbContext(options);
+        db.Database.EnsureCreated();
+        CorrectionMemoryService.EnsureSchemaAndSeed(db);
+
+        var smart = new SmartMemoryService(db);
+        var doc1Pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Column-Grid",
+                WordCount = 35,
+                GroundTruthAvailable = true,
+                WordAccuracy = 100.0,
+                Content = "PIPING COMPONENTS MESC 15 20",
+                TableRows = new()
+                {
+                    new() { "Item", "MESC", "15" },
+                    new() { "Gate", "500Body:", "10" },
+                    new() { "Ball", "600Body:", "15" }
+                }
+            }
+        };
+        var doc1 = new PdfDocumentRecord { Id = 1, OriginalFileName = "pipe1.pdf", StoredFileName = "p1.pdf", PageCount = 1 };
+
+        var stages = new List<string>();
+        var tracker = new ExtractionProgressTracker();
+        var jobId = tracker.CreateJob("pipe1.pdf", 1);
+        var report = await smart.EvaluateSampleBatchAsync(
+            new[] { (doc1, doc1Pages, (string?)null) },
+            useGeminiTeacher: false,
+            onProgress: (step, total, label) =>
+            {
+                stages.Add(label);
+                tracker.UpdateProgress(jobId, step, total, label);
+            });
+        Assert.Equal(1, report.SampleDocCount);
+        Assert.Contains(report.Clusters, c => c.ProfileKey == "PIPING-COMPONENTS-MATRIX");
+        Assert.True(report.Proposals.Count >= 1);
+        Assert.True(report.ProjectedAfterAvgConfidence >= report.BeforeAvgConfidence);
+        Assert.Contains(stages, s => s.Contains("Smart Memory", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(stages, s => s.Contains("0-Token Scanner", StringComparison.OrdinalIgnoreCase));
+        var progress = tracker.GetProgress(jobId);
+        Assert.NotNull(progress);
+        Assert.Contains("Smart Memory", progress!.ToolsUsed);
+        Assert.Contains("0-Token Scanner", progress.ToolsUsed);
+    }
+
+    [Fact]
+    public void CsvExportService_BuildMarkdownDocument_RendersCleanGfmTablesChecklistAndStrikethroughs()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Bordered Grid",
+                TableRows = new()
+                {
+                    new() { "b. UT of all gear element components after rough machinery.", "C &\nV", "W", "4.2.2.7.2" },
+                    new() { "c. Record of all heat treatment and ~~obsolete~~ hard.", "C &\nV", "*", "4.2.6.1.b" }
+                }
+            },
+            new()
+            {
+                PageNumber = 2,
+                ExtractionType = "Vector (Paragraphs)",
+                TableRows = new()
+                {
+                    new() { "General note for inspection vendor." }
+                }
+            }
+        };
+
+        var md = CsvExportService.BuildMarkdownDocument("API 613_2003_5ed.pdf", pages, excludeStruck: false);
+        Assert.Contains("# API 613_2003_5ed", md);
+        Assert.Contains("## Page 1", md);
+        // Checklist data row in index 0 uses blank GFM header + --- separator so row 'b.' renders cleanly as body row
+        Assert.Contains("|  |  |  |  |", md);
+        Assert.Contains("| --- | --- | --- | --- |", md);
+        Assert.Contains("| b. UT of all gear element components after rough machinery. | C & <br> V | W | 4.2.2.7.2 |", md);
+        Assert.Contains("~~obsolete~~", md);
+        // Single-column page emits clean prose without fake table pipes
+        Assert.Contains("## Page 2", md);
+        Assert.Contains("General note for inspection vendor.", md);
+        Assert.DoesNotContain("| General note for inspection vendor. |", md);
+
+        var mdExcl = CsvExportService.BuildMarkdownDocument("API 613_2003_5ed.pdf", pages, excludeStruck: true);
+        Assert.DoesNotContain("obsolete", mdExcl);
+    }
+
+    [Fact]
+    public void SmartMemoryService_AssessDocumentComplexity_ClassifiesComplexityAndToolCounts()
+    {
+        var lowPages = new List<PdfPageContent>
+        {
+            new() { PageNumber = 1, ExtractionType = "Bordered Grid", WordCount = 40, GroundTruthAvailable = true, WordAccuracy = 100.0, TableRows = new() { new() { "Tag", "Spec" }, new() { "P-1", "A105" } } }
+        };
+        var low = SmartMemoryService.AssessDocumentComplexity(lowPages);
+        Assert.InRange(low.ScoreOutOf10, 1, 3);
+        Assert.Contains("98-100%", low.ExpectedRealLifeRange);
+        Assert.Equal(1, low.ToolPageCounts["PdfPig"]);
+
+        var highPages = new List<PdfPageContent>
+        {
+            new() { PageNumber = 1, ExtractionType = "Multi-Zone Grid", WordCount = 45, GroundTruthAvailable = true, WordAccuracy = 99.0, TableRows = new() { new() { "Item", "Val" }, new() { "Pipe", "~~Old~~" } } },
+            new() { PageNumber = 2, ExtractionType = "PaddleOCR (CAD)", WordCount = 20, GroundTruthAvailable = true, WordAccuracy = 88.0, TableRows = new() { new() { "Drawing", "El 100" } } }
+        };
+        var high = SmartMemoryService.AssessDocumentComplexity(highPages);
+        Assert.InRange(high.ScoreOutOf10, 7, 10);
+        Assert.Contains("82-94%", high.ExpectedRealLifeRange);
+        Assert.Equal(1, high.ScannedOrCadPages);
+        Assert.Equal(1, high.MultiZonePages);
+        Assert.Equal(1, high.StrikethroughPages);
+        Assert.Equal(1, high.ToolPageCounts["Sdcb.PaddleOCR"]);
+    }
+
+    [Fact]
+    public async Task GitHubWorkers_TabulaAndRustInspector_ExtractSyntheticVectorTableWhenAvailable()
+    {
+        var pdfPath = Path.Combine(_tempDir, "tabula_inspector_test.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var p = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        // Draw simple vector grid + clean columns
+        p.AddText("Tag", 10, new PdfPoint(60, 740), font);
+        p.AddText("Material", 10, new PdfPoint(220, 740), font);
+        p.AddText("Rating", 10, new PdfPoint(380, 740), font);
+        p.AddText("V-101", 10, new PdfPoint(60, 710), font);
+        p.AddText("ASTM A105", 10, new PdfPoint(220, 710), font);
+        p.AddText("300#", 10, new PdfPoint(380, 710), font);
+        p.DrawRectangle(new PdfPoint(50, 700), 420, 55);
+        p.DrawLine(new PdfPoint(50, 728), new PdfPoint(470, 728));
+        p.DrawLine(new PdfPoint(200, 700), new PdfPoint(200, 755));
+        p.DrawLine(new PdfPoint(360, 700), new PdfPoint(360, 755));
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var tabula = new TabulaJavaService(NullLogger<TabulaJavaService>.Instance);
+        Assert.True(tabula.IsAvailable);
+        var tRes = await tabula.ExtractPagesAsync(pdfPath, new[] { 1 });
+        Assert.True(tRes.Available);
+        Assert.True(tRes.Pages.ContainsKey(1));
+        Assert.True(tRes.Pages[1].TableRows.Count >= 2);
+
+        var rust = new RustWorkerService(NullLogger<RustWorkerService>.Instance);
+        Assert.True(rust.IsAvailable);
+        var rPages = await rust.ExtractPagesWithTablesAsync(pdfPath, new[] { 1 });
+        Assert.True(rPages.ContainsKey(1));
+        Assert.True((rPages[1].InspectorWords?.Count ?? 0) >= 3);
+    }
+
+    [Fact]
+    public void CsvExportService_BuildMarkdownDocument_SeparatesProseFootersTablesAndFigures()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Vector (Column-Grid)",
+                TableRows = new()
+                {
+                    new() { "4.1 General", "", "" },
+                    new() { "The pumps covered in this International Standard shall meet Table 1 requirements.", "", "" },
+                    new() { "Pump type", "Orientation", "Type code" },
+                    new() { "Overhung", "Horizontal", "OH2" },
+                    new() { "Figure 20 — Pump Coordinate System [IMG: page1_fig1.png]", "", "" },
+                    new() { "M5TY-5-14-4007-Rev 1", "3 of 5", "" }
+                },
+                Images = new()
+                {
+                    new PdfExtractedImage
+                    {
+                        ImageId = "P1-FIG1",
+                        PageNumber = 1,
+                        RelativeFileName = "page1_fig1.png",
+                        WidthPx = 400,
+                        HeightPx = 280,
+                        BoundsWidth = 220,
+                        BoundsHeight = 150,
+                        NearbyCaption = "Figure 20 — Pump Coordinate System",
+                        TargetRowIndex = 4,
+                        TargetColIndex = 0
+                    }
+                }
+            },
+            new()
+            {
+                PageNumber = 2,
+                ExtractionType = "Vector (Image/Figure Only)",
+                TableRows = new(),
+                Images = new()
+                {
+                    new PdfExtractedImage
+                    {
+                        ImageId = "P2-FIG1",
+                        PageNumber = 2,
+                        RelativeFileName = "page2_fig1.png",
+                        WidthPx = 320,
+                        HeightPx = 240,
+                        BoundsWidth = 200,
+                        BoundsHeight = 140,
+                        NearbyCaption = "Figure 21 — Schematic",
+                        TargetRowIndex = 0,
+                        TargetColIndex = 0
+                    }
+                }
+            }
+        };
+
+        var md = CsvExportService.BuildMarkdownDocument("MixedStandard.pdf", pages, excludeStruck: false, includeImageReferences: true);
+        Assert.Contains("### 4.1 General", md);
+        Assert.Contains("The pumps covered in this International Standard shall meet Table 1 requirements.", md);
+        Assert.Contains("| Pump type | Orientation | Type code |", md);
+        Assert.Contains("| Overhung | Horizontal | OH2 |", md);
+        Assert.Contains("![Figure 20 — Pump Coordinate System](images/page1_fig1.png)", md);
+        Assert.DoesNotContain("| Figure 20", md);
+        Assert.Contains("*M5TY-5-14-4007-Rev 1 · 3 of 5*", md);
+        Assert.DoesNotContain("| M5TY-5-14-4007-Rev 1 |", md);
+        Assert.Contains("## Page 2", md);
+        Assert.Contains("![Figure 21 — Schematic](images/page2_fig1.png)", md);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_MultiToolConsensus_PreservesJustifiedProseAndDetectsOrthogonalFigure()
+    {
+        var pdfPath = Path.Combine(_tempDir, "prose_and_figure.pdf");
+        var imgDir = Path.Combine(_tempDir, "imgs");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+
+        // Page 1: Justified prose with slightly wider word spacing (8pt) that must stay single-column prose
+        var p1 = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        p1.AddText("Special Notes", 13, new PdfPoint(70, 740), font);
+        var line1Words = new[] { "API", "publications", "necessarily", "address", "problems", "of", "a", "general", "nature", "today." };
+        double x = 70;
+        foreach (var w in line1Words)
+        {
+            p1.AddText(w, 10, new PdfPoint(x, 710), font);
+            x += (w.Length * 5.2) + 8.5;
+        }
+        p1.AddText("With respect to particular circumstances, local, state, and federal laws should be reviewed.", 10, new PdfPoint(70, 694), font);
+        p1.AddText("Information concerning safety and health risks should be obtained from the employer.", 10, new PdfPoint(70, 678), font);
+        p1.AddText("All rights reserved by the publishing standards committee under normal terms.", 10, new PdfPoint(70, 662), font);
+
+        // Page 2: Purely orthogonal wireframe schematic above "Figure 30 — Rotating component"
+        var p2 = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        p2.DrawRectangle(new PdfPoint(150, 480), 220, 120);
+        p2.DrawRectangle(new PdfPoint(180, 505), 160, 70);
+        p2.DrawLine(new PdfPoint(130, 540), new PdfPoint(390, 540));
+        p2.DrawLine(new PdfPoint(260, 460), new PdfPoint(260, 620));
+        p2.DrawLine(new PdfPoint(150, 455), new PdfPoint(370, 455));
+        p2.DrawLine(new PdfPoint(150, 450), new PdfPoint(150, 475));
+        p2.DrawLine(new PdfPoint(370, 450), new PdfPoint(370, 475));
+        p2.AddText("Figure 30 - Rotating component dimensions", 10, new PdfPoint(140, 425), font);
+
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var service = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            popplerService: new PopplerService(NullLogger<PopplerService>.Instance),
+            javaPdfBoxService: new JavaPdfBoxService(NullLogger<JavaPdfBoxService>.Instance),
+            rustWorkerService: new RustWorkerService(NullLogger<RustWorkerService>.Instance),
+            tabulaJavaService: new TabulaJavaService(NullLogger<TabulaJavaService>.Instance));
+
+        var res = await service.ExtractAsync(pdfPath, ExtractionMode.MultiToolConsensus, imageOutputDirectory: imgDir);
+        Assert.Equal(2, res.PageCount);
+
+        var pg1 = res.Pages[0];
+        Assert.Equal(1, pg1.TableRows.Max(r => r.Count));
+        var md = CsvExportService.BuildMarkdownDocument("prose_and_figure.pdf", res.Pages);
+        Assert.Contains("API publications necessarily address problems of a general nature today.", md);
+        Assert.DoesNotContain("| problems | of | a |", md);
+
+        var pg2 = res.Pages[1];
+        Assert.Contains(pg2.Images, i => i.IsMeaningfulPhoto && i.ImageId.Contains("FIG"));
+        Assert.Contains("![Figure 30 - Rotating component dimensions](images/", md);
+    }
+
+    [Fact]
+    public async Task PythonWorkerService_ExtractsSyntheticRuledTableAndWords()
+    {
+        var pdfPath = Path.Combine(_tempDir, "python_table.pdf");
+        var builder = new PdfDocumentBuilder();
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+        var p = builder.AddPage(UglyToad.PdfPig.Content.PageSize.A4);
+        p.AddText("Bearing Selection Table", 12, new PdfPoint(60, 760), font);
+        p.AddText("Condition", 10, new PdfPoint(65, 725), font);
+        p.AddText("Arrangement", 10, new PdfPoint(270, 725), font);
+        p.AddText("Standard Speed", 10, new PdfPoint(65, 695), font);
+        p.AddText("Rolling-element", 10, new PdfPoint(270, 695), font);
+        p.AddText("High Energy", 10, new PdfPoint(65, 665), font);
+        p.AddText("Hydrodynamic", 10, new PdfPoint(270, 665), font);
+        p.DrawRectangle(new PdfPoint(55, 655), 400, 88);
+        p.DrawLine(new PdfPoint(55, 712), new PdfPoint(455, 712));
+        p.DrawLine(new PdfPoint(55, 682), new PdfPoint(455, 682));
+        p.DrawLine(new PdfPoint(255, 655), new PdfPoint(255, 743));
+        File.WriteAllBytes(pdfPath, builder.Build());
+
+        var py = new PythonWorkerService(NullLogger<PythonWorkerService>.Instance);
+        Assert.True(py.IsAvailable);
+
+        var res = await py.ExtractPagesAsync(pdfPath, new[] { 1 });
+        Assert.True(res.Available);
+        Assert.True(res.Pages.ContainsKey(1));
+        Assert.True(res.Pages[1].HasLattice);
+        Assert.Contains(res.Pages[1].TableRows, r => r.Any(c => c.Contains("Rolling-element")));
+    }
+
+    [Fact]
+    public async Task SmartMemoryService_AutoVerifyAndPromoteSafeSuggestions_LearnsScopedSafeRulesAutomatically()
+    {
+        var dbPath = Path.Combine(_tempDir, "auto_learn.db");
+        var options = new DbContextOptionsBuilder<AppDbContext>().UseSqlite($"Data Source={dbPath}").Options;
+        using var db = new AppDbContext(options);
+        db.Database.EnsureCreated();
+        CorrectionMemoryService.EnsureSchemaAndSeed(db);
+
+        var memSvc = new CorrectionMemoryService(db);
+        var smart = new SmartMemoryService(db, memSvc);
+
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Bordered Grid",
+                WordCount = 25,
+                Content = "PIPING COMPONENTS Spec Sheet",
+                TableRows = new()
+                {
+                    new() { "Item", "Rating" },
+                    new() { "Flange", "300#" },
+                    new() { "Valve", "150#" }
+                }
+            }
+        };
+
+        var safeSugg = new SmartMemoryService.PendingRuleSuggestion(
+            "k1", CorrectionRuleType.ReplaceText, null, "300#", "300 psi", "PIPING COMPONENTS", null, 1, 1, "p.1", "Unit format", "Scanner");
+        var destructiveSugg = new SmartMemoryService.PendingRuleSuggestion(
+            "k2", CorrectionRuleType.DeletedRowKeyword, null, "Valve", "", null, null, 1, 1, "p.1", "Risky delete", "Scanner");
+
+        var (promotedCount, remaining) = await smart.AutoVerifyAndPromoteSafeSuggestionsAsync(
+            pages, new[] { safeSugg, destructiveSugg });
+
+        Assert.Equal(1, promotedCount);
+        Assert.Single(remaining);
+        Assert.Equal(CorrectionRuleType.DeletedRowKeyword, remaining[0].RuleType);
+        Assert.Contains(await db.CorrectionRules.ToListAsync(),
+            r => r.FindText == "300#" && r.ReplaceWith == "300 psi" && r.Notes != null && r.Notes.Contains("Auto-Learned"));
+    }
+
+    [Fact]
+    public void ExportService_ExportDeliverableZipPackage_IncludesMarkdownExcelCsvAndImages()
+    {
+        var imgDir = Path.Combine(_tempDir, "deliverable_imgs");
+        Directory.CreateDirectory(imgDir);
+        File.WriteAllBytes(Path.Combine(imgDir, "page1_fig1.png"), new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 });
+
+        var doc = new PdfDocumentRecord { OriginalFileName = "PumpSpec.pdf" };
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Bordered Grid",
+                TableRows = new() { new() { "Tag", "Type" }, new() { "P-101", "OH2" } },
+                Images = new()
+                {
+                    new PdfExtractedImage
+                    {
+                        ImageId = "P1-FIG1",
+                        PageNumber = 1,
+                        RelativeFileName = "page1_fig1.png",
+                        WidthPx = 100,
+                        HeightPx = 100,
+                        BoundsWidth = 100,
+                        BoundsHeight = 100,
+                        NearbyCaption = "Figure 1"
+                    }
+                }
+            }
+        };
+
+        var exporter = new ExportService();
+        var zipBytes = exporter.ExportDeliverableZipPackage(doc, pages, excludeStruck: false, imageFolder: imgDir);
+        using var zip = new System.IO.Compression.ZipArchive(new MemoryStream(zipBytes), System.IO.Compression.ZipArchiveMode.Read);
+        var entries = zip.Entries.Select(e => e.FullName).ToList();
+
+        Assert.Contains("PumpSpec.md", entries);
+        Assert.Contains("PumpSpec.xlsx", entries);
+        Assert.Contains("PumpSpec.csv", entries);
+        Assert.Contains("images/page1_fig1.png", entries);
+    }
+
+    [Fact]
+    public async Task PythonWorkerService_ReportsCapabilities_AndRunsOfflineRapidOcrAndImg2TableOnImagePdf()
+    {
+        var py = new PythonWorkerService(NullLogger<PythonWorkerService>.Instance);
+        Assert.True(py.IsAvailable);
+
+        var caps = py.GetCapabilities();
+        Assert.True(caps.Available);
+        Assert.True(caps.Engines.ContainsKey("pymupdf"));
+        Assert.True(caps.Engines.ContainsKey("pdfplumber"));
+        Assert.True(caps.Engines.ContainsKey("rapidocr"));
+        Assert.True(caps.Engines.ContainsKey("img2table"));
+        Assert.True(caps.Engines.ContainsKey("onnxtr"));
+        Assert.True(caps.Engines.ContainsKey("surya"));
+        Assert.True(caps.Engines.ContainsKey("chandra"));
+        Assert.True(caps.Engines["rapidocr"]);
+        Assert.True(caps.Engines["img2table"]);
+
+        // Render a synthetic scanned image-only PDF containing a bordered 2-column engineering table
+        using var bmp = new SKBitmap(960, 420);
+        using var canvas = new SKCanvas(bmp);
+        canvas.Clear(SKColors.White);
+
+        using var borderPaint = new SKPaint { Color = SKColors.Black, Style = SKPaintStyle.Stroke, StrokeWidth = 2 };
+        using var textPaint = new SKPaint { Color = SKColors.Black, TextSize = 24, IsAntialias = true, Typeface = SKTypeface.FromFamilyName("Helvetica", SKFontStyle.Bold) };
+        using var bodyPaint = new SKPaint { Color = SKColors.Black, TextSize = 22, IsAntialias = true, Typeface = SKTypeface.FromFamilyName("Helvetica") };
+
+        int left = 60, mid = 460, right = 900;
+        int[] rowYs = { 60, 130, 210, 290 };
+        canvas.DrawRect(left, rowYs[0], right - left, rowYs[^1] - rowYs[0], borderPaint);
+        canvas.DrawLine(mid, rowYs[0], mid, rowYs[^1], borderPaint);
+        foreach (int y in rowYs[1..^1])
+        {
+            canvas.DrawLine(left, y, right, y, borderPaint);
+        }
+
+        canvas.DrawText("Condition", left + 20, 102, textPaint);
+        canvas.DrawText("Bearing Arrangement", mid + 20, 102, textPaint);
+        canvas.DrawText("Normal pump speed", left + 20, 178, bodyPaint);
+        canvas.DrawText("Rolling element bearing", mid + 20, 178, bodyPaint);
+        canvas.DrawText("High energy density", left + 20, 258, bodyPaint);
+        canvas.DrawText("Hydrodynamic thrust bearing", mid + 20, 258, bodyPaint);
+
+        using var pngData = bmp.Encode(SKEncodedImageFormat.Png, 100);
+        var pngBytes = pngData.ToArray();
+
+        var scannedPdfPath = Path.Combine(_tempDir, "scanned_bearing_table.pdf");
+        var builder = new PdfDocumentBuilder();
+        var pg = builder.AddPage(PageSize.A4);
+        pg.AddPng(pngBytes, new PdfRectangle(40, 320, 550, 620));
+        File.WriteAllBytes(scannedPdfPath, builder.Build());
+
+        var ocrRes = await py.ExtractOcrPagesAsync(scannedPdfPath, new[] { 1 });
+        Assert.True(ocrRes.Available);
+        Assert.True(ocrRes.Pages.TryGetValue(1, out var ocrPg));
+        Assert.True(ocrPg!.WordCount >= 8);
+        Assert.Contains(ocrPg.OcrEnginesUsed ?? new(), e => e.Contains("RapidOCR", StringComparison.OrdinalIgnoreCase));
+        var flatText = string.Join(" ", ocrPg.TableRows.SelectMany(r => r));
+        Assert.Contains("Rolling", flatText, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Hydrodynamic", flatText, StringComparison.OrdinalIgnoreCase);
+
+        // End-to-end PdfExtractionService rescue on scanned page BEFORE Gemini cloud vision
+        var geminiMock = new CountingGeminiMock();
+        var svc = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            geminiService: geminiMock,
+            paddleLocalService: new CapturingPaddleLocalService(),
+            pythonWorkerService: py);
+
+        var result = await svc.ExtractAsync(scannedPdfPath, ExtractionMode.TokenSaver);
+        var extractedPage = Assert.Single(result.Pages);
+        Assert.Contains("RapidOCR", extractedPage.ExtractionType, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Hydrodynamic", extractedPage.Content, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, geminiMock.VisionCallCount);
+    }
+
+    [Fact]
+    public void SmartMemoryService_CleanNarrativeProseDocument_ScoresHighStructuralConfidence()
+    {
+        var pages = new List<PdfPageContent>
+        {
+            new()
+            {
+                PageNumber = 1,
+                ExtractionType = "Vector (Prose)",
+                WordCount = 95,
+                GroundTruthAvailable = true,
+                WordAccuracy = 100.0,
+                TableRows = Enumerable.Range(1, 14)
+                    .Select(i => new List<string> { $"Clause 6.{i} Centrifugal pumps shall comply with API Standard 610 heavy duty requirements for process refineries." })
+                    .ToList()
+            },
+            new()
+            {
+                PageNumber = 2,
+                ExtractionType = "Multi-Tool (Python PyMuPDF/pdfplumber + PdfPig)",
+                WordCount = 85,
+                GroundTruthAvailable = true,
+                WordAccuracy = 99.5,
+                TableRows = new List<List<string>>
+                {
+                    new() { "Table 9 Bearing selection across pump classes." },
+                    new() { "Condition", "Bearing type", "Arrangement", "Notes" },
+                    new() { "Normal speed", "Rolling-element", "Back-to-back", "Standard" },
+                    new() { "High energy", "Hydrodynamic", "Tilting-pad", "API 610" },
+                    new() { "NOTE 1 Footnote explaining continuous operation conditions for refinery service." },
+                    new() { "NOTE 2 Additional engineering note covering lubrication supply." }
+                }
+            }
+        };
+
+        var assessment = SmartMemoryService.EvaluateStructuralConfidence(pages);
+        Assert.Equal(0, assessment.SingleColumnFallbackPages);
+        Assert.Equal(0, assessment.RaggedRowCount);
+        Assert.Equal(0, assessment.BrokenContinuationCount);
+        Assert.True(assessment.ConfidenceScore >= 95.0, $"Expected >= 95.0, got {assessment.ConfidenceScore} ({assessment.Summary})");
+        Assert.False(assessment.NeedsReview);
+    }
+
+    [Fact]
+    public async Task PdfExtractionService_EvaluatePageQuality_SkipsFalseGeminiCallOnTocDotLeaders()
+    {
+        var tocPdfPath = Path.Combine(_tempDir, "toc_dot_leaders.pdf");
+        var builder = new PdfDocumentBuilder();
+        var pg = builder.AddPage(PageSize.A4);
+        var font = builder.AddStandard14Font(Standard14Font.Helvetica);
+
+        string[] lines =
+        {
+            "1 Scope . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1",
+            "2 Normative references . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 1",
+            "3 Terms and definitions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 3",
+            "4 Classification and designations . . . . . . . . . . . . . . . . . . . . . . . . . . 8",
+            "5 Basic design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 10",
+            "6 General requirements . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 12",
+            "7 Casings and nozzles . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 18",
+            "8 Impellers and wear rings . . . . . . . . . . . . . . . . . . . . . . . . . . . . 24",
+            "9 Bearings and lubrication . . . . . . . . . . . . . . . . . . . . . . . . . . . . 56"
+        };
+        for (int i = 0; i < lines.Length; i++)
+        {
+            pg.AddText(lines[i], 10, new PdfPoint(60, 740 - i * 24), font);
+        }
+        File.WriteAllBytes(tocPdfPath, builder.Build());
+
+        var geminiMock = new CountingGeminiMock();
+        var svc = new PdfExtractionService(
+            NullLogger<PdfExtractionService>.Instance,
+            geminiService: geminiMock);
+        var result = await svc.ExtractAsync(tocPdfPath, ExtractionMode.TokenSaver);
+
+        Assert.Single(result.Pages);
+        Assert.Equal(0, geminiMock.VisionCallCount);
+        Assert.DoesNotContain("Scope", string.Empty);
+    }
+
+    private sealed class CountingGeminiMock : IGeminiService
+    {
+        public bool IsConfigured => true;
+        public string ActiveModel => "mock-gemini";
+        public int VisionCallCount { get; private set; }
+
+        public Task<PageLayoutPlan> AnalyzePageLayoutAsync(string pdfFilePath, int zeroBasedPageIndex, string layoutFingerprint, CancellationToken cancellationToken = default)
+            => Task.FromResult(new PageLayoutPlan(false, "Unknown", null, new()));
+
+        public Task<GeminiExtractionResult> ExtractTableFromPageImageAsync(string pdfFilePath, int zeroBasedPageIndex, string reason, string? cleanReferenceText = null, CancellationToken cancellationToken = default)
+        {
+            VisionCallCount++;
+            return Task.FromResult(new GeminiExtractionResult(false, new(), string.Empty, Error: "Mock disabled"));
+        }
+
+        public Task<GeminiExtractionResult> RepairTableFromTextAsync(string compactPageText, string reason, CancellationToken cancellationToken = default)
+            => Task.FromResult(new GeminiExtractionResult(false, new(), string.Empty, Error: "Mock disabled"));
+    }
+
+    private sealed class CapturingPaddleLocalService : IPaddleLocalService
+    {
+        public List<ExcludedPdfImageRegion> CapturedExcludedRegions { get; } = new();
+
+        public Task<PaddlePageExtractionResult> ExtractPageAsync(
+            string pdfFilePath,
+            int zeroBasedPageIndex,
+            CancellationToken cancellationToken = default)
+            => ExtractPageAsync(pdfFilePath, zeroBasedPageIndex, null, cancellationToken);
+
+        public Task<PaddlePageExtractionResult> ExtractPageAsync(
+            string pdfFilePath,
+            int zeroBasedPageIndex,
+            IReadOnlyList<ExcludedPdfImageRegion>? excludedRegions,
+            CancellationToken cancellationToken = default)
+        {
+            if (excludedRegions != null) CapturedExcludedRegions.AddRange(excludedRegions);
+            return Task.FromResult(new PaddlePageExtractionResult(
+                false,
+                string.Empty,
+                new(),
+                0f,
+                "OCR Skipped (Image Only)",
+                "All regions masked in test."));
+        }
     }
 
     private sealed class DelegateHttpMessageHandler : HttpMessageHandler

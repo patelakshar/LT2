@@ -29,5 +29,5 @@ public interface IPdfExtractionService
         string? jobId = null,
         IProgress<(int Page, int Total)>? progress = null,
         CancellationToken cancellationToken = default,
-        bool allowOllama = false);
+        int? vendorTemplateId = null);
 }

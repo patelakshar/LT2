@@ -9,7 +9,8 @@
     --lt-border: #E2E8F0;
     --lt-slate: #64748B;
     --lt-dark-slate: #334155;
-    --lt-strike: #475569;
+    --lt-strike: #C00000;
+    --lt-strike-bg: #FEE2E2;
 }
 
 body {
@@ -375,10 +376,10 @@ body {
     background-color: #EFF6FF;
 }
 
-/* Clean Strikethrough (NO red/pink cell fills) */
+/* Synced Strikethrough Styling matching Excel .xlsx (#C00000 text on #FEE2E2 highlight) */
 .lt-excel-grid td.struck-cell,
 .table td.struck-cell {
-    background-color: transparent !important;
+    background-color: var(--lt-strike-bg) !important;
     box-shadow: none !important;
     color: var(--lt-strike) !important;
     text-decoration: line-through;
@@ -388,13 +389,15 @@ del.strike-text,
 del.struck-span {
     text-decoration: line-through !important;
     color: var(--lt-strike) !important;
-    background-color: transparent !important;
-    padding: 0;
+    background-color: var(--lt-strike-bg) !important;
+    border-radius: 3px;
+    padding: 0 3px;
 }
 
 #raw-pane del.strike-text,
 #raw-pane del.struck-span {
-    color: #94a3b8 !important;
+    color: #fca5a5 !important;
+    background-color: rgba(192, 0, 0, 0.22) !important;
 }
 
 /* KPI & Upload helpers */
@@ -432,6 +435,117 @@ pre, code {
     font-size: 0.8rem;
     color: var(--lt-slate);
     padding: 0.85rem 1.5rem;
+}
+
+/* Smooth UI/UX Polish: Grouped Controls, Insights Strip, & Clean Dropdowns */
+.lt-action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid #f1f5f9;
+}
+
+.lt-action-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+}
+
+.lt-dropdown-menu {
+    border: 1px solid var(--lt-border);
+    border-radius: 10px;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.10);
+    padding: 0.35rem;
+    font-size: 0.85rem;
+    min-width: 230px;
+}
+
+.lt-dropdown-menu .dropdown-item {
+    border-radius: 6px;
+    padding: 0.45rem 0.7rem;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    transition: background-color 0.12s ease;
+}
+
+.lt-dropdown-menu .dropdown-item:hover {
+    background-color: #f1f5f9;
+    color: #0f172a;
+}
+
+.lt-insights-bar {
+    background: #ffffff;
+    border: 1px solid var(--lt-border);
+    border-radius: 10px;
+    padding: 0.55rem 0.95rem;
+    margin-bottom: 12px;
+    box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03);
+}
+
+.lt-md-section-heading {
+    font-size: 1.02rem;
+    font-weight: 700;
+    color: #0f172a;
+    margin: 1.15rem 0 0.45rem 0;
+}
+
+.lt-md-figure {
+    margin: 1rem auto;
+    padding: 0.85rem;
+    border: 1px solid #e2e8f0;
+    border-radius: 8px;
+    background: #f8fafc;
+    text-align: center;
+    max-width: 680px;
+}
+
+.lt-md-figure img {
+    max-width: 100%;
+    max-height: 360px;
+    object-fit: contain;
+    border-radius: 4px;
+    background: #ffffff;
+    cursor: zoom-in;
+}
+
+.lt-md-figure figcaption {
+    margin-top: 0.5rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #475569;
+}
+
+.lt-md-page-footer {
+    margin-top: 0.5rem;
+    padding-top: 0.4rem;
+    border-top: 1px dashed #e2e8f0;
+    font-size: 0.8rem;
+    font-style: italic;
+    color: #64748b;
+}
+
+.lt-tab-scroll {
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+
+.tab-pane {
+    transition: opacity 0.16s ease-in-out;
+}
+
+.lt-page-card {
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.lt-page-card:hover {
+    border-color: #cbd5e1;
 }
 
 @media (max-width: 768px) {

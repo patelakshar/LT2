@@ -71,12 +71,38 @@ public class PdfDocumentRecord
     public string? Notes { get; set; }
 
     /// <summary>
+    /// Canonical sheet/document layout fingerprint detected by SmartMemoryService (e.g. API-610-DATASHEET, PIPING-COMPONENTS-MATRIX).
+    /// </summary>
+    [MaxLength(120)]
+    public string? LayoutProfile { get; set; }
+
+    /// <summary>
+    /// Structural grid quality score (0-100) combining column regularity, glued-colon absence, false-strike safety, and row integrity.
+    /// </summary>
+    public double? StructuralConfidence { get; set; }
+
+    /// <summary>
+    /// JSON serialized SmartMemoryReport recording applied, skipped, and safety-blocked rules for this extraction.
+    /// </summary>
+    public string? MemoryAuditJson { get; set; }
+
+    /// <summary>
+    /// JSON serialized list of discovered pending correction-rule suggestions awaiting user approval.
+    /// </summary>
+    public string? PendingSuggestionsJson { get; set; }
+
+    /// <summary>
     /// Human-readable name of the extraction library/engine(s) used (e.g. PdfPig, Sdcb.PaddleOCR, Gemini).
     /// </summary>
     public string GetToolSummary()
     {
-        if (ModelUsed.Contains("Ollama", StringComparison.OrdinalIgnoreCase) ||
-            ExtractionMethod.Contains("LocalVlm", StringComparison.OrdinalIgnoreCase))
+        if (ModelUsed.Contains("Template", StringComparison.OrdinalIgnoreCase))
+            return ModelUsed;
+        if (ExtractionMethod.Equals("MultiToolConsensus", StringComparison.OrdinalIgnoreCase) ||
+            ModelUsed.Contains("Poppler", StringComparison.OrdinalIgnoreCase) ||
+            ModelUsed.Contains("PDFBox", StringComparison.OrdinalIgnoreCase) ||
+            ModelUsed.Contains("Tabula", StringComparison.OrdinalIgnoreCase) ||
+            ModelUsed.Contains("Rust", StringComparison.OrdinalIgnoreCase))
             return ModelUsed;
         if (ExtractionMethod.Equals("PaddleLocal", StringComparison.OrdinalIgnoreCase))
             return "Sdcb.PaddleOCR";
@@ -148,9 +174,13 @@ public class PdfPageContent
 
     public string GetToolName(string? documentModelUsed = null)
     {
-        if (ExtractionType.Contains("Ollama", StringComparison.OrdinalIgnoreCase) ||
-            ExtractionType.Contains("Local VLM", StringComparison.OrdinalIgnoreCase))
-            return string.IsNullOrWhiteSpace(documentModelUsed) ? "Ollama VLM" : documentModelUsed;
+        if (ExtractionType.StartsWith("Template (", StringComparison.OrdinalIgnoreCase))
+            return ExtractionType;
+        if (ExtractionType.StartsWith("Multi-Tool", StringComparison.OrdinalIgnoreCase) ||
+            ExtractionType.StartsWith("Poppler", StringComparison.OrdinalIgnoreCase) ||
+            ExtractionType.StartsWith("Java PDFBox", StringComparison.OrdinalIgnoreCase) ||
+            ExtractionType.StartsWith("Rust", StringComparison.OrdinalIgnoreCase))
+            return ExtractionType;
         if (ExtractionType.Contains("Hybrid", StringComparison.OrdinalIgnoreCase) &&
             ExtractionType.Contains("PaddleOCR", StringComparison.OrdinalIgnoreCase))
             return "PdfPig + Sdcb.PaddleOCR";
@@ -181,5 +211,7 @@ public class PdfExtractedImage
     public int? TargetRowIndex { get; set; }
     public int? TargetColIndex { get; set; }
     public bool IsMeaningfulPhoto =>
-        BoundsWidth >= 18.0 || BoundsHeight >= 18.0;
+        BoundsWidth >= 16.0 &&
+        BoundsHeight >= 12.0 &&
+        (BoundsWidth * BoundsHeight) >= 324.0;
 }

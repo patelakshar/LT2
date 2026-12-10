@@ -11,7 +11,7 @@ public static class PdfPigGridExtractor
     public sealed record VerticalLineSegment(double X, double YBottom, double YTop);
 
     private static readonly Regex RunningHeaderFooterRegex = new(
-        @"^(?:DEP\b.*\b|Page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|M\d[A-Z0-9-]{4,}.*|Metric\s+units\b.*)$",
+        @"^(?:DEP\b.*\b|Page\s+\d+\s+of\s+\d+|\d+\s+of\s+\d+|M\d[A-Z0-9-]{4,}.*|Metric\s+units\b.*|ISO\s+13709.*|API\s+Standard\s+610.*|©\s*ISO\s*\d{4}.*|Copyright\s+American\s+Petroleum\s+Institute.*)$",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     public static bool TryExtractGridTable(
@@ -31,17 +31,19 @@ public static class PdfPigGridExtractor
             return false;
         }
 
+        var cleanLetters = PdfPigStrikethroughService.FilterNoiseLetters(page, letters);
+
         var datasheetStrikes = PdfPigStrikethroughService.CollectAllStrikeSegments(page);
         if (extraStrikeSegments is { Count: > 0 })
         {
             MergeMissingStrikeSegments(datasheetStrikes, extraStrikeSegments);
         }
-        if (PdfDatasheetExtractor.TryExtractFormDatasheet(page, letters, datasheetStrikes, out alignedText, out tableRows, out diagnostics))
+        if (PdfDatasheetExtractor.TryExtractFormDatasheet(page, cleanLetters, datasheetStrikes, out alignedText, out tableRows, out diagnostics))
         {
             return true;
         }
 
-        PdfPigStrikethroughService.ExtractGridLineCandidates(page, letters, out var rowLines, out var colLines, out var verticalSegments);
+        PdfPigStrikethroughService.ExtractGridLineCandidates(page, cleanLetters, out var rowLines, out var colLines, out var verticalSegments);
 
         if (rowLines.Count < 4 || colLines.Count < 3)
         {
@@ -57,13 +59,124 @@ public static class PdfPigGridExtractor
         }
 
         // Character-level glyph strikethrough check with vertical column and horizontal row isolation
-        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(letters, strikeSegments, colLines, rowLines);
+        var glyphs = PdfPigStrikethroughService.CheckGlyphsStrikethrough(cleanLetters, strikeSegments, colLines, rowLines);
         var allWords = PdfPigStrikethroughService.BuildWordsFromGlyphs(glyphs, colLines, verticalSegments);
+        if (allWords.Any(w => w.Text.Equals("SHEET", StringComparison.OrdinalIgnoreCase) ||
+                              w.Text.Equals("PROPOSALS", StringComparison.OrdinalIgnoreCase) ||
+                              w.Text.Equals("CONSTRUCTION", StringComparison.OrdinalIgnoreCase) ||
+                              w.Text.Equals("MATERIALS", StringComparison.OrdinalIgnoreCase) ||
+                              w.Text.Equals("REQUIREMENTS", StringComparison.OrdinalIgnoreCase)))
+        {
+            PdfDatasheetExtractor.InjectTinyVectorCheckboxSymbols(page, allWords);
+        }
+
+        return TryExtractGridTableFromWordsAndLines(
+            page.Width,
+            page.Height,
+            allWords,
+            rowLines,
+            colLines,
+            verticalSegments,
+            strikeSegments,
+            out alignedText,
+            out tableRows,
+            out diagnostics);
+    }
+
+    internal static void TrimDetachedOuterRowLines(
+        double pageHeight,
+        List<double> rowLines,
+        List<double> colLines,
+        List<(double X, double YBottom, double YTop)> verticalSegments)
+    {
+        if (rowLines.Count < 4 || colLines.Count < 2) return;
+
+        int CountVerticalWallsInBand(double yLow, double yHigh, bool interiorOnly)
+        {
+            double minSpan = Math.Clamp((yHigh - yLow) * 0.35, 6.0, 28.0);
+            var cols = interiorOnly && colLines.Count >= 4
+                ? colLines.Skip(1).Take(colLines.Count - 2)
+                : colLines;
+            return cols.Count(cx => verticalSegments.Any(v =>
+                Math.Abs(v.X - cx) <= 4.0 &&
+                (Math.Min(v.YTop, yHigh) - Math.Max(v.YBottom, yLow)) >= minSpan));
+        }
+
+        while (rowLines.Count >= 4)
+        {
+            double topY = rowLines[0];
+            double nextY = rowLines[1];
+            bool unenclosed = CountVerticalWallsInBand(nextY + 2.0, topY - 2.0, interiorOnly: false) < 2;
+            bool figureOuterFrame = (topY - nextY) > 55.0 &&
+                                    colLines.Count >= 4 &&
+                                    CountVerticalWallsInBand(nextY + 2.0, topY - 2.0, interiorOnly: true) == 0;
+            if (figureOuterFrame || (unenclosed && (topY - nextY > 45.0 || topY >= pageHeight * 0.90)))
+            {
+                rowLines.RemoveAt(0);
+            }
+            else
+            {
+                break;
+            }
+        }
+        while (rowLines.Count >= 4)
+        {
+            double botY = rowLines[^1];
+            double prevY = rowLines[^2];
+            bool unenclosed = CountVerticalWallsInBand(botY + 2.0, prevY - 2.0, interiorOnly: false) < 2;
+            bool figureOuterFrame = (prevY - botY) > 55.0 &&
+                                    colLines.Count >= 4 &&
+                                    CountVerticalWallsInBand(botY + 2.0, prevY - 2.0, interiorOnly: true) == 0;
+            if (figureOuterFrame || (unenclosed && (prevY - botY > 55.0 || botY <= pageHeight * 0.08)))
+            {
+                rowLines.RemoveAt(rowLines.Count - 1);
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+
+    internal static bool TryExtractGridTableFromWordsAndLines(
+        double pageWidth,
+        double pageHeight,
+        List<PdfPigStrikethroughService.WordBox> allWords,
+        List<double> rawRowLines,
+        List<double> rawColLines,
+        List<(double X, double YBottom, double YTop)> verticalSegments,
+        List<PdfPigStrikethroughService.StrikeSegment> strikeSegments,
+        out string alignedText,
+        out List<List<string>> tableRows,
+        out string? diagnostics)
+    {
+        alignedText = string.Empty;
+        tableRows = new List<List<string>>();
+        diagnostics = null;
+
+        var rowLines = new List<double>(rawRowLines);
+        var colLines = new List<double>(rawColLines);
+        TrimDetachedOuterRowLines(pageHeight, rowLines, colLines, verticalSegments);
+
+        if (rowLines.Count < 4 || colLines.Count < 3)
+        {
+            return false;
+        }
 
         double tableTop = rowLines[0];
         double tableBottom = rowLines[^1];
         double tableLeft = colLines[0];
         double tableRight = colLines[^1];
+
+        // Filter extreme top/bottom outer-margin running boilerplate words before cell mapping
+        allWords = allWords.Where(w =>
+        {
+            if (pageHeight <= 0 || (w.Bottom < pageHeight * 0.935 && w.Top > pageHeight * 0.065)) return true;
+            var t = w.Text.Replace("~~", "").Trim();
+            if (t is "ISO" or "API" or "Standard" or "610" or "/" or "13709" or "13709:2003(E)" or "Copyright" or "American" or "Petroleum" or "Institute" or "©" or "2003" or "—" or "All" or "rights" or "reserved" or "Provided" or "by" or "IHS" or "under" or "license" or "with")
+                return false;
+            return !Regex.IsMatch(t, @"^\d{1,3}$");
+        }).ToList();
 
         // STRICT TABLE BOUNDARY ISOLATION:
         // Exclude words outside [tableLeft - 2, tableRight + 2] x [tableBottom - 2, tableTop + 2].
@@ -324,8 +437,9 @@ public static class PdfPigGridExtractor
         }
 
         // Reject outer-frame / cover / title-box false positives and coarse <=10 col frames trapping a 2-zone split page.
+        // Keep genuine multi-column bordered tables (e.g. >= 7 uniform full-height columns like API 610 Table H.2).
         int bodyWordCount = allWords.Count(w =>
-            w.Bottom < page.Height * 0.935 && w.Top > page.Height * 0.065);
+            w.Bottom < pageHeight * 0.935 && w.Top > pageHeight * 0.065);
         int maxPopulatedInAnyRow = extractedGrid.Count > 0
             ? extractedGrid.Max(r => r.Count(c => !string.IsNullOrWhiteSpace(c)))
             : 0;
@@ -336,21 +450,26 @@ public static class PdfPigGridExtractor
             return false;
         }
 
-        if (maxCols <= 10 && page.Width > 0 && bodyWordCount >= 40)
+        double tableSpanY = Math.Max(1.0, tableTop - tableBottom);
+        int fullHeightColWalls = colLines.Count(cx =>
+            verticalSegments.Where(v => Math.Abs(v.X - cx) <= 4.0)
+                .Sum(v => Math.Max(0.0, Math.Min(v.YTop, tableTop) - Math.Max(v.YBottom, tableBottom))) >= tableSpanY * 0.55);
+
+        if (maxCols <= 10 && fullHeightColWalls < 7 && pageWidth > 0 && bodyWordCount >= 40)
         {
             var bodyOnly = allWords
-                .Where(w => w.Bottom < page.Height * 0.91 && w.Top > page.Height * 0.07)
+                .Where(w => w.Bottom < pageHeight * 0.91 && w.Top > pageHeight * 0.07)
                 .ToList();
             bool isNotesSheet = bodyOnly.Any(w =>
-                w.Text.Equals("NOTES:", StringComparison.OrdinalIgnoreCase) && w.Left < page.Width * 0.12);
+                w.Text.Equals("NOTES:", StringComparison.OrdinalIgnoreCase) && w.Left < pageWidth * 0.12);
             if (!isNotesSheet && bodyOnly.Count >= 30)
             {
-                for (double gx = page.Width * 0.34; gx <= page.Width * 0.64; gx += 4.0)
+                for (double gx = pageWidth * 0.34; gx <= pageWidth * 0.64; gx += 4.0)
                 {
                     if (bodyOnly.Count(w => w.Left < gx && w.Right > gx) == 0)
                     {
                         double leftMax = bodyOnly.Where(w => w.Right <= gx).Select(w => w.Right).DefaultIfEmpty(0).Max();
-                        double rightMin = bodyOnly.Where(w => w.Left >= gx).Select(w => w.Left).DefaultIfEmpty(page.Width).Min();
+                        double rightMin = bodyOnly.Where(w => w.Left >= gx).Select(w => w.Left).DefaultIfEmpty(pageWidth).Min();
                         if (rightMin - leftMax >= 8.0 &&
                             bodyOnly.Count(w => w.Right <= gx) >= 10 &&
                             bodyOnly.Count(w => w.Left >= gx) >= 10)
